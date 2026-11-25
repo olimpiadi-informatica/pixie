@@ -11,12 +11,14 @@ rm -rf prof-out
 mkdir -p prof-out
 
 (cd pixie-shared && RUSTFLAGS='-C instrument-coverage' LLVM_PROFILE_FILE="${SELFDIR}/prof-out/test-pixie-shared-%m-%p.profraw" cargo +nightly test --no-fail-fast --all-features)
-(cd pixie-uefi && RUSTFLAGS='-Cinstrument-coverage -Zno-profiler-runtime' cargo +nightly build -F coverage)
+(cd pixie-drivers && RUSTFLAGS='-C instrument-coverage' LLVM_PROFILE_FILE="${SELFDIR}/prof-out/test-pixie-drivers-%m-%p.profraw" cargo +nightly test --no-fail-fast)
+(cd pixie-client && RUSTFLAGS='-C instrument-coverage' LLVM_PROFILE_FILE="${SELFDIR}/prof-out/test-pixie-client-%m-%p.profraw" cargo +nightly test --target x86_64-unknown-linux-gnu --no-fail-fast)
+(cd pixie-client && RUSTFLAGS='-Cinstrument-coverage -Zno-profiler-runtime' cargo +nightly build -F coverage)
 (cd pixie-web && trunk build)
 (cd pixie-server && RUSTFLAGS='-C instrument-coverage' LLVM_PROFILE_FILE="${SELFDIR}/prof-out/build-pixie-server-%m-%p.profraw" cargo +nightly build)
 
 mkdir -p "${STORAGE_DIR}/tftpboot" "${STORAGE_DIR}/images" "${STORAGE_DIR}/chunks" "${STORAGE_DIR}/admin"
-cp "pixie-uefi/target/x86_64-unknown-uefi/debug/pixie-uefi.efi" "${STORAGE_DIR}/tftpboot/"
+cp "pixie-client/target/x86_64-unknown-uefi/debug/pixie-client.efi" "${STORAGE_DIR}/tftpboot/"
 cp -r pixie-web/dist/* "${STORAGE_DIR}/admin/"
 [ -f "${STORAGE_DIR}/config.yaml" ] || cp pixie-server/example.config.yaml "${STORAGE_DIR}/config.yaml"
 
@@ -34,18 +36,29 @@ fi
 EOF
 
 mapfile -t TEST_OBJECTS < <(
-  RUSTFLAGS='-C instrument-coverage' \
-    cargo +nightly test --manifest-path pixie-shared/Cargo.toml --no-fail-fast --all-features --no-run --message-format=json |
+  (
+    RUSTFLAGS='-C instrument-coverage' \
+      cargo +nightly test --manifest-path pixie-shared/Cargo.toml --no-fail-fast --all-features --no-run --message-format=json
+    RUSTFLAGS='-C instrument-coverage' \
+      cargo +nightly test --manifest-path pixie-drivers/Cargo.toml --no-fail-fast --no-run --message-format=json
+    RUSTFLAGS='-C instrument-coverage' \
+      cargo +nightly test --manifest-path pixie-client/Cargo.toml --target x86_64-unknown-linux-gnu --no-fail-fast --no-run --message-format=json
+  ) |
     jq -r 'select(.profile.test == true) | .filenames[] | select(endswith(".dSYM") | not) | ("-object", .)'
 )
+
+DEMANGLER_ARGS=()
+if command -v rustfilt &>/dev/null; then
+  DEMANGLER_ARGS=(-Xdemangler=rustfilt)
+fi
 
 llvm-profdata merge -sparse prof-out/*.profraw -o prof-out/pixie.profdata
 llvm-cov show \
   -instr-profile=prof-out/pixie.profdata \
   -object pixie-server/target/debug/pixie-server \
-  -object pixie-uefi/target/x86_64-unknown-uefi/debug/pixie-uefi.efi \
+  -object pixie-client/target/x86_64-unknown-uefi/debug/pixie-client.efi \
   "${TEST_OBJECTS[@]}" \
-  -Xdemangler=rustfilt \
+  "${DEMANGLER_ARGS[@]}" \
   --ignore-filename-regex='/.cargo' \
   --ignore-filename-regex='/.rustup' \
   --format html \

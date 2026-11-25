@@ -10,7 +10,7 @@ use futures::future::{Either, select};
 use pixie_shared::{HINT_PORT, HintPacket, RegistrationInfo, UnitStats};
 use uefi::proto::console::text::{Color, Key, ScanCode};
 
-use crate::os::error::{Error, Result};
+use crate::os::error::Result;
 use crate::os::net::{ETH_PACKET_SIZE, UdpSocket};
 use crate::os::ui::DrawArea;
 use crate::os::{input, ui};
@@ -63,6 +63,7 @@ pub async fn register(server_ip: Ipv4Addr) -> Result<()> {
     let udp = UdpSocket::bind(Some(HINT_PORT)).await?;
     let mut buf = [0; ETH_PACKET_SIZE];
 
+    let mut has_hint = false;
     let mut hint = true;
     let mut images = Vec::new();
 
@@ -75,20 +76,38 @@ pub async fn register(server_ip: Ipv4Addr) -> Result<()> {
                 let recv = Box::pin(udp.recv_from(&mut buf));
                 let key = Box::pin(input::read_key());
                 match select(recv, key).await {
-                    Either::Left(((buf, _), _)) => {
-                        let hint: HintPacket = postcard::from_bytes(buf)?;
-                        {
-                            let mut data = data.borrow_mut();
-                            data.station = hint.station;
-                            data.groups = hint.groups;
+                    Either::Left(((buf, _), _)) => match postcard::from_bytes::<HintPacket>(buf) {
+                        Ok(pkt) => {
+                            if pkt.groups.is_empty() || pkt.images.is_empty() {
+                                log::warn!("Ignoring HintPacket with empty groups or images");
+                                continue;
+                            }
+                            images = pkt.images;
+                            let mut d = data.borrow_mut();
+                            d.groups = pkt.groups;
+                            d.station = pkt.station;
+                            if !d.groups.contains_key(&d.station.group) {
+                                d.station.group = *d.groups.keys().next().unwrap();
+                            }
+                            if !images.contains(&d.station.image) {
+                                d.station.image = images[0].clone();
+                            }
+                            drop(d);
+                            has_hint = true;
+                            ui::update_content(&draw_content);
+                            ui::flush();
                         }
-                        images = hint.images;
-                        ui::update_content(&draw_content);
-                        ui::flush();
-                    }
+                        Err(e) => {
+                            log::warn!("Ignoring invalid HintPacket: {e}");
+                        }
+                    },
                     Either::Right((key, _)) => {
+                        let key = key?;
+                        if !has_hint {
+                            continue;
+                        }
                         hint = false;
-                        break key?;
+                        break key;
                     }
                 }
             }
@@ -108,26 +127,28 @@ pub async fn register(server_ip: Ipv4Addr) -> Result<()> {
             let mut data = data.borrow_mut();
             match data.selected {
                 0 => {
-                    data.station.group = *data
+                    if let Some(&prev) = data
                         .groups
                         .keys()
                         .rev()
                         .cycle()
                         .skip_while(|g| **g != data.station.group)
                         .nth(1)
-                        .ok_or(Error::msg("Invalid group"))?;
+                    {
+                        data.station.group = prev;
+                    }
                 }
                 1 => data.station.row = data.station.row.wrapping_sub(1),
                 2 => data.station.col = data.station.col.wrapping_sub(1),
                 3 => {
-                    data.station.image = images[(images
-                        .iter()
-                        .position(|x| x == &data.station.image)
-                        .ok_or(Error::msg("Invalid image name"))?
-                        + images.len()
-                        - 1)
-                        % images.len()]
-                    .clone();
+                    if !images.is_empty() {
+                        let idx = images
+                            .iter()
+                            .position(|x| x == &data.station.image)
+                            .unwrap_or(0);
+                        data.station.image =
+                            images[(idx + images.len() - 1) % images.len()].clone();
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -136,24 +157,26 @@ pub async fn register(server_ip: Ipv4Addr) -> Result<()> {
             let mut data = data.borrow_mut();
             match data.selected {
                 0 => {
-                    data.station.group = *data
+                    if let Some(&next) = data
                         .groups
                         .keys()
                         .cycle()
                         .skip_while(|g| **g != data.station.group)
                         .nth(1)
-                        .ok_or(Error::msg("Invalid group"))?;
+                    {
+                        data.station.group = next;
+                    }
                 }
                 1 => data.station.row = data.station.row.wrapping_add(1),
                 2 => data.station.col = data.station.col.wrapping_add(1),
                 3 => {
-                    data.station.image = images[(images
-                        .iter()
-                        .position(|x| x == &data.station.image)
-                        .ok_or(Error::msg("Invalid image name"))?
-                        + 1)
-                        % images.len()]
-                    .clone();
+                    if !images.is_empty() {
+                        let idx = images
+                            .iter()
+                            .position(|x| x == &data.station.image)
+                            .unwrap_or(0);
+                        data.station.image = images[(idx + 1) % images.len()].clone();
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -168,15 +191,18 @@ pub async fn register(server_ip: Ipv4Addr) -> Result<()> {
     let mem_stats = crate::os::memory::stats();
     let stat = UnitStats {
         ram: mem_stats.used + mem_stats.free + mem_stats.other,
-        disk: crate::os::disk::Disk::largest().size(),
+        disk: crate::os::disk::Disk::largest().await.size(),
         cpu: crate::os::util::get_cpu_model(),
     };
 
+    drop(udp);
     let station = data.borrow().station.clone();
-    let rpc = RpcClient::new(server_ip).await?;
-    rpc.register(station, stat).await?;
+    RpcClient::new(server_ip)
+        .await?
+        .register(station, stat)
+        .await?;
 
-    log::info!("Registration successful! {:?}", data.borrow().station);
+    log::info!("Registration successful! {}", data.borrow().station);
 
     Ok(())
 }
