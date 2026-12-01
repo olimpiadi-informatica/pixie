@@ -25,7 +25,7 @@ futures = "0.3.32"
 tokio-stream = { version = "0.1.18", features = ["sync", "time"] }
 chrono = "0.4.44"
 tokio-util = "0.7.18"
-lz4_flex = "0.11.6"
+lz4_flex = "0.14.2"
 dhcproto = "0.15.0"
 hickory-resolver = "0.26.3"
 
