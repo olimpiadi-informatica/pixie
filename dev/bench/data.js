@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797119014307,
+  "lastUpdate": 1797119241658,
   "repoUrl": "https://github.com/olimpiadi-informatica/pixie",
   "entries": {
     "Flash codec micro-benchmark (chunk_codec)": [
@@ -1555,6 +1555,45 @@ window.BENCHMARK_DATA = {
           {
             "name": "flash, cached (qemu e2e)",
             "value": 14.035,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "committer": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "distinct": true,
+          "id": "e72167ea243a62a6c64c640762e63cbf878e5a39",
+          "message": "Bump minicov and unpin nightly",
+          "timestamp": "2026-12-13T00:41:02+01:00",
+          "tree_id": "097f87ad81ef3b31ad331c4901eabbcc0d28925f",
+          "url": "https://github.com/olimpiadi-informatica/pixie/commit/e72167ea243a62a6c64c640762e63cbf878e5a39"
+        },
+        "date": 1797119241636,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "store (qemu e2e)",
+            "value": 22.186,
+            "unit": "s"
+          },
+          {
+            "name": "flash, cold (qemu e2e)",
+            "value": 16.404,
+            "unit": "s"
+          },
+          {
+            "name": "flash, cached (qemu e2e)",
+            "value": 11.466,
             "unit": "s"
           }
         ]
