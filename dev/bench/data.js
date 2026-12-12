@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795387657080,
+  "lastUpdate": 1797094518208,
   "repoUrl": "https://github.com/olimpiadi-informatica/pixie",
   "entries": {
     "Flash codec micro-benchmark (chunk_codec)": [
@@ -827,6 +827,96 @@ window.BENCHMARK_DATA = {
             "name": "chunk_codec/decode_32_drops_stride32",
             "value": 873743,
             "range": "± 6713",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "committer": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "distinct": true,
+          "id": "4c7338f01682387eb7b42e7fd9e6013337c5aa0c",
+          "message": "Simplify implementation: remove bijection and simplify bytesfmt",
+          "timestamp": "2026-12-12T17:52:35+01:00",
+          "tree_id": "fd8716c707616c691d85123a3cae8b9bb0bb3c7b",
+          "url": "https://github.com/olimpiadi-informatica/pixie/commit/4c7338f01682387eb7b42e7fd9e6013337c5aa0c"
+        },
+        "date": 1797094517463,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "chunk_codec/roundtrip_20b",
+            "value": 117,
+            "range": "± 2",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/roundtrip_200kib",
+            "value": 85696,
+            "range": "± 453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/roundtrip_4mib",
+            "value": 4601319,
+            "range": "± 74194",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/encode_4mib",
+            "value": 846940,
+            "range": "± 4348",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_0_drops",
+            "value": 194432,
+            "range": "± 1797",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_1_drop",
+            "value": 297342,
+            "range": "± 1863",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_4_drops_stride32",
+            "value": 881198,
+            "range": "± 9410",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_16_drops_stride32",
+            "value": 884546,
+            "range": "± 9548",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_16_drops_burst",
+            "value": 887105,
+            "range": "± 6867",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_32_drops_burst",
+            "value": 874901,
+            "range": "± 9161",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_32_drops_stride32",
+            "value": 903935,
+            "range": "± 15807",
             "unit": "ns/iter"
           }
         ]
