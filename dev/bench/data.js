@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797094764632,
+  "lastUpdate": 1797119014307,
   "repoUrl": "https://github.com/olimpiadi-informatica/pixie",
   "entries": {
     "Flash codec micro-benchmark (chunk_codec)": [
@@ -917,6 +917,96 @@ window.BENCHMARK_DATA = {
             "name": "chunk_codec/decode_32_drops_stride32",
             "value": 903935,
             "range": "± 15807",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "committer": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "distinct": true,
+          "id": "e72167ea243a62a6c64c640762e63cbf878e5a39",
+          "message": "Bump minicov and unpin nightly",
+          "timestamp": "2026-12-13T00:41:02+01:00",
+          "tree_id": "097f87ad81ef3b31ad331c4901eabbcc0d28925f",
+          "url": "https://github.com/olimpiadi-informatica/pixie/commit/e72167ea243a62a6c64c640762e63cbf878e5a39"
+        },
+        "date": 1797119013989,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "chunk_codec/roundtrip_20b",
+            "value": 116,
+            "range": "± 1",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/roundtrip_200kib",
+            "value": 85086,
+            "range": "± 1453",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/roundtrip_4mib",
+            "value": 4536631,
+            "range": "± 24329",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/encode_4mib",
+            "value": 868806,
+            "range": "± 2687",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_0_drops",
+            "value": 224603,
+            "range": "± 1005",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_1_drop",
+            "value": 321142,
+            "range": "± 1046",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_4_drops_stride32",
+            "value": 870035,
+            "range": "± 10339",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_16_drops_stride32",
+            "value": 875909,
+            "range": "± 1609",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_16_drops_burst",
+            "value": 875099,
+            "range": "± 7633",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_32_drops_burst",
+            "value": 895534,
+            "range": "± 5886",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "chunk_codec/decode_32_drops_stride32",
+            "value": 892474,
+            "range": "± 4218",
             "unit": "ns/iter"
           }
         ]
