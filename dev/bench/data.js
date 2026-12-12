@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797094518208,
+  "lastUpdate": 1797094764632,
   "repoUrl": "https://github.com/olimpiadi-informatica/pixie",
   "entries": {
     "Flash codec micro-benchmark (chunk_codec)": [
@@ -1426,6 +1426,45 @@ window.BENCHMARK_DATA = {
           {
             "name": "flash, cached (qemu e2e)",
             "value": 13.975,
+            "unit": "s"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "committer": {
+            "email": "casarin.filippo17@gmail.com",
+            "name": "Filippo Casarin",
+            "username": "Virv12"
+          },
+          "distinct": true,
+          "id": "4c7338f01682387eb7b42e7fd9e6013337c5aa0c",
+          "message": "Simplify implementation: remove bijection and simplify bytesfmt",
+          "timestamp": "2026-12-12T17:52:35+01:00",
+          "tree_id": "fd8716c707616c691d85123a3cae8b9bb0bb3c7b",
+          "url": "https://github.com/olimpiadi-informatica/pixie/commit/4c7338f01682387eb7b42e7fd9e6013337c5aa0c"
+        },
+        "date": 1797094764610,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "store (qemu e2e)",
+            "value": 26.088,
+            "unit": "s"
+          },
+          {
+            "name": "flash, cold (qemu e2e)",
+            "value": 18.872,
+            "unit": "s"
+          },
+          {
+            "name": "flash, cached (qemu e2e)",
+            "value": 14.035,
             "unit": "s"
           }
         ]
