@@ -35,11 +35,11 @@ impl UnitSelector {
         } else if let Some(ip) = selector.strip_prefix("ip:") {
             ip.parse::<Ipv4Addr>().ok().map(UnitSelector::IpAddr)
         } else if let Some(group) = selector.strip_prefix("group:") {
-            state
-                .config
-                .groups
-                .get_by_first(&group.to_owned())
-                .map(|&group| UnitSelector::Group(group))
+            group
+                .parse::<u8>()
+                .ok()
+                .filter(|id| state.config.groups.contains_key(id))
+                .map(UnitSelector::Group)
         } else if let Some(image) = selector.strip_prefix("image:") {
             state
                 .config
@@ -96,9 +96,10 @@ impl State {
         if !self.config.images.contains(&station.image) {
             bail!("Unknown image: {}", station.image);
         }
-        let Some(&group) = self.config.groups.get_by_first(&station.group) else {
+        if !self.config.groups.contains_key(&station.group) {
             bail!("Unknown group: {}", station.group);
-        };
+        }
+        let group = station.group;
 
         let mut res = Ok(());
         self.units.send_modify(|units| {

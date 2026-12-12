@@ -2,7 +2,6 @@
 
 extern crate alloc;
 
-pub mod bijection;
 pub mod chunk_codec;
 #[cfg(feature = "std")]
 pub mod config;
@@ -15,7 +14,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "std")]
 use std::{collections::HashMap, net::Ipv4Addr};
 
-pub use bijection::Bijection;
 #[cfg(feature = "std")]
 pub use config::*;
 
@@ -101,7 +99,7 @@ pub type ChunksStats = BTreeMap<ChunkHash, ChunkStats>;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct RegistrationInfo {
-    pub group: String,
+    pub group: u8,
     pub row: u8,
     pub col: u8,
     pub image: String,
@@ -118,7 +116,7 @@ pub struct UnitStats {
 pub struct HintPacket {
     pub station: RegistrationInfo,
     pub images: Vec<String>,
-    pub groups: Bijection<String, u8>,
+    pub groups: BTreeMap<u8, String>,
 }
 
 /// The maximum number of bytes in a udp packet with mtu 1500

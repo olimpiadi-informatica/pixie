@@ -1,5 +1,5 @@
-use crate::{Action, Bijection, UnitStats};
-use alloc::{string::String, vec::Vec};
+use crate::{Action, UnitStats};
+use alloc::{collections::BTreeMap, string::String, vec::Vec};
 use ipnet::Ipv4Net;
 use macaddr::MacAddr6;
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,7 @@ pub struct HttpConfig {
 pub struct Config {
     pub hosts: HostsConfig,
     pub http: HttpConfig,
-    pub groups: Bijection<String, u8>,
+    pub groups: BTreeMap<u8, String>,
     pub images: Vec<String>,
 }
 

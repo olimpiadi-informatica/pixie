@@ -136,7 +136,7 @@ impl State {
         };
         for unit in &units {
             ensure!(
-                config.groups.get_by_second(&unit.group).is_some(),
+                config.groups.contains_key(&unit.group),
                 "unit group {} not found in config",
                 unit.group,
             );

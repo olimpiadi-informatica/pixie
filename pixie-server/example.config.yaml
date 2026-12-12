@@ -8,8 +8,8 @@ hosts:
 http:
   listen_on: 0.0.0.0:8080
 groups:
-  - [room0, 0]
-  - [room1, 1]
+  0: room0
+  1: room1
 images:
   - contestant
   - worker

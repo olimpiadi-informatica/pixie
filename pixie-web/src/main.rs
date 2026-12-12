@@ -735,6 +735,7 @@ struct GroupSummary {
 
 #[component]
 fn GroupSection(
+    group_id: u8,
     group_name: Memo<String>,
     unit_macs: Memo<Vec<MacAddr6>>,
     unit_signals: RwSignal<HashMap<MacAddr6, RwSignal<Unit>>>,
@@ -790,10 +791,10 @@ fn GroupSection(
         s
     });
 
-    let url_flash = move || format!("admin/action/group:{}/flash", group_name.get());
-    let url_boot = move || format!("admin/action/group:{}/boot", group_name.get());
-    let url_restart = move || format!("admin/action/group:{}/restart", group_name.get());
-    let url_cancel = move || format!("admin/action/group:{}/wait", group_name.get());
+    let url_flash = move || format!("admin/action/group:{group_id}/flash");
+    let url_boot = move || format!("admin/action/group:{group_id}/boot");
+    let url_restart = move || format!("admin/action/group:{group_id}/restart");
+    let url_cancel = move || format!("admin/action/group:{group_id}/wait");
 
     view! {
         <div class="card bg-base-100 shadow-sm border border-base-300">
@@ -865,7 +866,7 @@ fn GroupSection(
                                 children=move |image: String| {
                                     let label = format!("Image: {image}");
                                     let url = move || {
-                                        format!("admin/image/group:{}/{}", group_name.get(), image)
+                                        format!("admin/image/group:{group_id}/{image}")
                                     };
                                     view! {
                                         <button
@@ -1071,7 +1072,7 @@ fn App() -> impl IntoView {
     let group_ids = Memo::new(move |_| {
         config.with(|c| {
             c.as_ref()
-                .map(|cfg| cfg.groups.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+                .map(|cfg| cfg.groups.keys().copied().collect::<Vec<_>>())
                 .unwrap_or_default()
         })
     });
@@ -1206,7 +1207,7 @@ fn App() -> impl IntoView {
                             let group_name = Memo::new(move |_| {
                                 config.with(|c| {
                                     c.as_ref()
-                                        .and_then(|cfg| cfg.groups.get_by_second(&id))
+                                        .and_then(|cfg| cfg.groups.get(&id))
                                         .cloned()
                                         .unwrap_or_else(|| format!("Group {id}"))
                                 })
@@ -1241,7 +1242,7 @@ fn App() -> impl IntoView {
                         let group_name = Memo::new(move |_| {
                             config.with(|c| {
                                 c.as_ref()
-                                    .and_then(|cfg| cfg.groups.get_by_second(&id))
+                                    .and_then(|cfg| cfg.groups.get(&id))
                                     .cloned()
                                     .unwrap_or_else(|| format!("Group {id}"))
                             })
@@ -1256,6 +1257,7 @@ fn App() -> impl IntoView {
                         });
                         view! {
                             <GroupSection
+                                group_id=id
                                 group_name=group_name
                                 unit_macs=unit_macs
                                 unit_signals=unit_signals

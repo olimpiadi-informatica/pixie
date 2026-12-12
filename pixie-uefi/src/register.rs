@@ -1,5 +1,7 @@
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::net::SocketAddrV4;
@@ -16,6 +18,7 @@ use crate::os::{input, ui};
 #[derive(Debug, Default)]
 struct Data {
     station: RegistrationInfo,
+    groups: BTreeMap<u8, String>,
     selected: usize,
 }
 
@@ -33,11 +36,12 @@ pub async fn register(server_addr: SocketAddrV4) -> Result<()> {
                 Color::White
             }
         };
-        draw_area.write_with_color(
-            &format!("Group:  {}\n", data2.station.group),
-            fg(0),
-            Color::Black,
-        );
+        let group_name = data2
+            .groups
+            .get(&data2.station.group)
+            .map(String::as_str)
+            .unwrap_or("?");
+        draw_area.write_with_color(&format!("Group:  {group_name}\n"), fg(0), Color::Black);
         draw_area.write_with_color(
             &format!("Row:    {}\n", data2.station.row),
             fg(1),
@@ -60,7 +64,6 @@ pub async fn register(server_addr: SocketAddrV4) -> Result<()> {
 
     let mut hint = true;
     let mut images = Vec::new();
-    let mut groups = Vec::new();
 
     ui::update_content(&draw_content);
     ui::flush();
@@ -73,9 +76,12 @@ pub async fn register(server_addr: SocketAddrV4) -> Result<()> {
                 match select(recv, key).await {
                     Either::Left(((buf, _), _)) => {
                         let hint: HintPacket = postcard::from_bytes(buf)?;
-                        data.borrow_mut().station = hint.station;
+                        {
+                            let mut data = data.borrow_mut();
+                            data.station = hint.station;
+                            data.groups = hint.groups;
+                        }
                         images = hint.images;
-                        groups = hint.groups.into_iter().map(|(k, _)| k).collect();
                         ui::update_content(&draw_content);
                         ui::flush();
                     }
@@ -101,14 +107,14 @@ pub async fn register(server_addr: SocketAddrV4) -> Result<()> {
             let mut data = data.borrow_mut();
             match data.selected {
                 0 => {
-                    data.station.group = groups
-                        .iter()
+                    data.station.group = *data
+                        .groups
+                        .keys()
                         .rev()
                         .cycle()
                         .skip_while(|g| **g != data.station.group)
                         .nth(1)
-                        .unwrap()
-                        .clone()
+                        .ok_or(Error::msg("Invalid group"))?;
                 }
                 1 => data.station.row = data.station.row.wrapping_sub(1),
                 2 => data.station.col = data.station.col.wrapping_sub(1),
@@ -129,13 +135,13 @@ pub async fn register(server_addr: SocketAddrV4) -> Result<()> {
             let mut data = data.borrow_mut();
             match data.selected {
                 0 => {
-                    data.station.group = groups
-                        .iter()
+                    data.station.group = *data
+                        .groups
+                        .keys()
                         .cycle()
                         .skip_while(|g| **g != data.station.group)
                         .nth(1)
-                        .unwrap()
-                        .clone()
+                        .ok_or(Error::msg("Invalid group"))?;
                 }
                 1 => data.station.row = data.station.row.wrapping_add(1),
                 2 => data.station.col = data.station.col.wrapping_add(1),

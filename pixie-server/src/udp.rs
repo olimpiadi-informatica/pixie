@@ -329,14 +329,12 @@ async fn broadcast_chunks(
 fn compute_hint(state: &State) -> Result<RegistrationInfo> {
     let Some(mut last) = state.get_registration_hint() else {
         return Ok(RegistrationInfo {
-            group: state
+            group: *state
                 .config
                 .groups
-                .iter()
+                .keys()
                 .next()
-                .context("there should be at least one group")?
-                .0
-                .clone(),
+                .context("there should be at least one group")?,
             row: 1,
             col: 1,
             image: state
@@ -348,9 +346,7 @@ fn compute_hint(state: &State) -> Result<RegistrationInfo> {
         });
     };
 
-    let units = state.get_units(UnitSelector::Group(
-        *state.config.groups.get_by_first(&last.group).unwrap(),
-    ));
+    let units = state.get_units(UnitSelector::Group(last.group));
     let positions = units
         .into_iter()
         .map(|unit| (unit.row, unit.col))
@@ -374,7 +370,7 @@ fn compute_hint(state: &State) -> Result<RegistrationInfo> {
     };
 
     Ok(RegistrationInfo {
-        group: last.group.clone(),
+        group: last.group,
         row,
         col,
         image: last.image.clone(),
