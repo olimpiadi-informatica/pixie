@@ -49,11 +49,7 @@ where
 
     unsafe {
         arch::gdt::init();
-        arch::paging::init(
-            &memory_map,
-            boot_info.framebuffer_base,
-            boot_info.framebuffer_size,
-        );
+        arch::paging::init(&memory_map, boot_info.framebuffers());
         arch::idt::init();
         arch::apic::init();
         arch::apic::start_periodic_timer(32, 100);

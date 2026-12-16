@@ -131,7 +131,10 @@ unsafe fn wbinvd() {
     }
 }
 
-pub unsafe fn init(memory_map: &MemoryMapOwned, fb_base: u64, fb_size: usize) {
+pub unsafe fn init(
+    memory_map: &MemoryMapOwned,
+    framebuffers: &[crate::boot_info::FramebufferInfo],
+) {
     {
         let mut ram = RAM_RANGES.lock();
         *ram = RamRanges::new();
@@ -168,9 +171,11 @@ pub unsafe fn init(memory_map: &MemoryMapOwned, fb_base: u64, fb_size: usize) {
     let pml4_phys = pml4 as u64;
     PML4_PHYS.store(pml4_phys, Ordering::SeqCst);
 
-    // Map GOP framebuffer into the new page tables BEFORE loading CR3 so early panic/log renders never fault.
-    if fb_base != 0 && fb_size != 0 {
-        map_mmio_inner(fb_base, fb_size, false);
+    // Map all GOP framebuffers into the new page tables BEFORE loading CR3 so early panic/log renders never fault.
+    for fb in framebuffers {
+        if fb.is_valid() {
+            map_mmio_inner(fb.base, fb.size, false);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

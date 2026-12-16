@@ -238,12 +238,12 @@ pub fn init(memory_map: &MemoryMapOwned, boot_info: &crate::boot_info::BootInfo)
             }
         }
     }
-    if boot_info.framebuffer_base != 0 && boot_info.framebuffer_size != 0 {
-        let fb_end = boot_info
-            .framebuffer_base
-            .saturating_add(boot_info.framebuffer_size as u64);
-        if fb_end > max_phys {
-            max_phys = fb_end;
+    for fb in boot_info.framebuffers() {
+        if fb.is_valid() {
+            let fb_end = fb.base.saturating_add(fb.size as u64);
+            if fb_end > max_phys {
+                max_phys = fb_end;
+            }
         }
     }
 

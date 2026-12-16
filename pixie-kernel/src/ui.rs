@@ -10,7 +10,7 @@ use pixie_shared::util::BytesFmt;
 use spin::Mutex;
 use uefi::proto::console::text::Color;
 
-use crate::boot_info::{BootInfo, FbPixelFormat};
+use crate::boot_info::{BootInfo, FbPixelFormat, FramebufferInfo, MAX_FRAMEBUFFERS};
 use crate::executor::{Executor, TASK_LEN};
 use crate::font::{FONT_HEIGHT, FONT_WIDTH, get_glyph};
 use crate::logger;
@@ -47,11 +47,8 @@ impl Default for ScreenChar {
 }
 
 pub struct Screen {
-    framebuffer_base: *mut u32,
-    fb_stride: usize,
-    fb_width: usize,
-    fb_height: usize,
-    pixel_format: FbPixelFormat,
+    framebuffers: [FramebufferInfo; MAX_FRAMEBUFFERS],
+    fb_count: usize,
     cols: usize,
     rows: usize,
     front_buffer: Vec<ScreenChar>,
@@ -104,19 +101,25 @@ fn pack_pixel(c: Color, format: FbPixelFormat) -> u32 {
 
 impl Screen {
     pub fn new(boot_info: BootInfo) -> Self {
-        let cols = ((boot_info.fb_width as usize) / FONT_WIDTH).max(80);
-        let rows = ((boot_info.fb_height as usize) / FONT_HEIGHT).max(25);
+        let mut framebuffers = [FramebufferInfo::empty(); MAX_FRAMEBUFFERS];
+        let mut fb_count = 0usize;
+        for &fb in boot_info.framebuffers() {
+            if fb.is_valid() && fb_count < MAX_FRAMEBUFFERS {
+                framebuffers[fb_count] = fb;
+                fb_count += 1;
+            }
+        }
+        let (logical_w, logical_h) = boot_info.logical_resolution();
+        let cols = ((logical_w as usize) / FONT_WIDTH).max(80);
+        let rows = ((logical_h as usize) / FONT_HEIGHT).max(25);
         COLS.store(cols, Ordering::Relaxed);
         ROWS.store(rows, Ordering::Relaxed);
 
         let total_chars = cols * rows;
 
         Self {
-            framebuffer_base: boot_info.framebuffer_base as *mut u32,
-            fb_stride: boot_info.fb_stride as usize,
-            fb_width: boot_info.fb_width as usize,
-            fb_height: boot_info.fb_height as usize,
-            pixel_format: boot_info.pixel_format,
+            framebuffers,
+            fb_count,
             cols,
             rows,
             front_buffer: vec![ScreenChar::default(); total_chars],
@@ -124,14 +127,8 @@ impl Screen {
         }
     }
 
-    fn draw_char_raw(&mut self, col: usize, row: usize, c: char, fg: u32, bg: u32) {
-        if self.framebuffer_base.is_null()
-            || self.fb_width == 0
-            || self.fb_height == 0
-            || self.fb_stride < self.fb_width
-            || col >= self.cols
-            || row >= self.rows
-        {
+    fn draw_char_raw(&mut self, col: usize, row: usize, c: char, fg: Color, bg: Color) {
+        if self.fb_count == 0 || col >= self.cols || row >= self.rows {
             return;
         }
 
@@ -139,22 +136,34 @@ impl Screen {
         let px = col * FONT_WIDTH;
         let py = row * FONT_HEIGHT;
 
-        for (y, &row_byte) in glyph.iter().enumerate().take(FONT_HEIGHT) {
-            let fb_y = py + y;
-            if fb_y >= self.fb_height {
-                break;
+        for fb in &self.framebuffers[..self.fb_count] {
+            if !fb.is_valid() {
+                continue;
             }
-            let row_offset = fb_y * self.fb_stride;
+            let base = fb.base as *mut u32;
+            let fb_width = fb.width as usize;
+            let fb_height = fb.height as usize;
+            let fb_stride = fb.stride as usize;
+            let fg_px = pack_pixel(fg, fb.pixel_format);
+            let bg_px = pack_pixel(bg, fb.pixel_format);
 
-            for x in 0..FONT_WIDTH {
-                let fb_x = px + x;
-                if fb_x >= self.fb_width {
+            for (y, &row_byte) in glyph.iter().enumerate().take(FONT_HEIGHT) {
+                let fb_y = py + y;
+                if fb_y >= fb_height {
                     break;
                 }
-                let is_fg = (row_byte & (0x80 >> x)) != 0;
-                let color = if is_fg { fg } else { bg };
-                unsafe {
-                    core::ptr::write_volatile(self.framebuffer_base.add(row_offset + fb_x), color);
+                let row_offset = fb_y * fb_stride;
+
+                for x in 0..FONT_WIDTH {
+                    let fb_x = px + x;
+                    if fb_x >= fb_width {
+                        break;
+                    }
+                    let is_fg = (row_byte & (0x80 >> x)) != 0;
+                    let color = if is_fg { fg_px } else { bg_px };
+                    unsafe {
+                        core::ptr::write_volatile(base.add(row_offset + fb_x), color);
+                    }
                 }
             }
         }
@@ -162,36 +171,32 @@ impl Screen {
 
     pub fn flush(&mut self) {
         let total = self.cols * self.rows;
-        let fmt = self.pixel_format;
         for i in 0..total {
             if self.front_buffer[i] != self.back_buffer[i] {
                 let cell = self.back_buffer[i];
                 let col = i % self.cols;
                 let row = i / self.cols;
-                self.draw_char_raw(
-                    col,
-                    row,
-                    cell.c,
-                    pack_pixel(cell.fg, fmt),
-                    pack_pixel(cell.bg, fmt),
-                );
+                self.draw_char_raw(col, row, cell.c, cell.fg, cell.bg);
                 self.front_buffer[i] = cell;
             }
         }
     }
 
     pub fn clear_all(&mut self, bg: Color) {
-        if !self.framebuffer_base.is_null()
-            && self.fb_width > 0
-            && self.fb_height > 0
-            && self.fb_stride >= self.fb_width
-        {
-            let bg_rgb = pack_pixel(bg, self.pixel_format);
-            for y in 0..self.fb_height {
-                let offset = y * self.fb_stride;
-                for x in 0..self.fb_width {
+        for fb in &self.framebuffers[..self.fb_count] {
+            if !fb.is_valid() {
+                continue;
+            }
+            let base = fb.base as *mut u32;
+            let fb_width = fb.width as usize;
+            let fb_height = fb.height as usize;
+            let fb_stride = fb.stride as usize;
+            let bg_rgb = pack_pixel(bg, fb.pixel_format);
+            for y in 0..fb_height {
+                let offset = y * fb_stride;
+                for x in 0..fb_width {
                     unsafe {
-                        core::ptr::write_volatile(self.framebuffer_base.add(offset + x), bg_rgb);
+                        core::ptr::write_volatile(base.add(offset + x), bg_rgb);
                     }
                 }
             }
@@ -227,14 +232,16 @@ pub fn init(boot_info: BootInfo) {
 
     Executor::spawn("[show_video_mode]", async move {
         let mut draw_area = DrawArea::video_mode();
+        let (w, h) = boot_info.logical_resolution();
+        let count = boot_info.framebuffers().len();
         loop {
             draw_area.clear();
             let width = draw_area.size().0;
-            let label = alloc::format!(
-                "GOP {w}x{h}",
-                w = boot_info.fb_width,
-                h = boot_info.fb_height
-            );
+            let label = match count {
+                0 => alloc::string::String::from("GOP none"),
+                1 => alloc::format!("GOP {w}x{h}"),
+                n => alloc::format!("GOP {w}x{h} x{n}"),
+            };
             write!(
                 draw_area,
                 "DISP:{0:1$}{label}",
@@ -298,6 +305,22 @@ pub fn init(boot_info: BootInfo) {
     }
 
     logger::on_ui_init();
+    log::info!(
+        "GOP: {} framebuffer(s) from {} handle(s)",
+        boot_info.framebuffers().len(),
+        boot_info.gop_handles_seen
+    );
+    for (idx, fb) in boot_info.framebuffers().iter().enumerate() {
+        log::info!(
+            "  fb[{idx}]: {}x{} stride={} base={:#x} size={} fmt={:?}",
+            fb.width,
+            fb.height,
+            fb.stride,
+            fb.base,
+            fb.size,
+            fb.pixel_format
+        );
+    }
 }
 
 pub fn flush() {

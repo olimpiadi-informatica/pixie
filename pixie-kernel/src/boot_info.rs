@@ -8,22 +8,74 @@ use uefi::proto::network::snp::{NetworkState, SimpleNetwork};
 use uefi::table::cfg::ConfigTableEntry;
 use uefi::{Handle, Identify};
 
+pub const MAX_FRAMEBUFFERS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FbPixelFormat {
     Bgr,
     Rgb,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramebufferInfo {
+    pub base: u64,
+    pub size: usize,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub pixel_format: FbPixelFormat,
+}
+
+impl FramebufferInfo {
+    pub const fn empty() -> Self {
+        Self {
+            base: 0,
+            size: 0,
+            width: 0,
+            height: 0,
+            stride: 0,
+            pixel_format: FbPixelFormat::Bgr,
+        }
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        self.base != 0
+            && self.size > 0
+            && self.width > 0
+            && self.height > 0
+            && self.stride >= self.width
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct BootInfo {
-    pub framebuffer_base: u64,
-    pub framebuffer_size: usize,
-    pub fb_width: u32,
-    pub fb_height: u32,
-    pub fb_stride: u32,
-    pub pixel_format: FbPixelFormat,
+    pub framebuffers: [FramebufferInfo; MAX_FRAMEBUFFERS],
+    pub fb_count: usize,
+    pub gop_handles_seen: usize,
     pub rsdp_addr: Option<u64>,
     pub uefi_mac: Option<[u8; 6]>,
+}
+
+impl BootInfo {
+    pub fn framebuffers(&self) -> &[FramebufferInfo] {
+        &self.framebuffers[..self.fb_count.min(MAX_FRAMEBUFFERS)]
+    }
+
+    pub fn logical_resolution(&self) -> (u32, u32) {
+        let mut min_w = u32::MAX;
+        let mut min_h = u32::MAX;
+        for fb in self.framebuffers() {
+            if fb.is_valid() {
+                min_w = min_w.min(fb.width);
+                min_h = min_h.min(fb.height);
+            }
+        }
+        if min_w == u32::MAX || min_h == u32::MAX {
+            (800, 600)
+        } else {
+            (min_w, min_h)
+        }
+    }
 }
 
 pub static BOOT_INFO: Mutex<Option<BootInfo>> = Mutex::new(None);
@@ -168,10 +220,15 @@ pub fn collect_and_exit_boot_services() -> (BootInfo, MemoryMapOwned) {
     }
     let uefi_mac = best_mac.map(|(_, m)| m).or(boot_mac);
 
-    // 4. Locate GOP Framebuffer
-    let (framebuffer_base, framebuffer_size, fb_width, fb_height, fb_stride, pixel_format) =
-        if let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>()
-            && let Ok(mut gop) = unsafe {
+    // 4. Locate all GOP Framebuffers (multi-screen replication)
+    let mut framebuffers = [FramebufferInfo::empty(); MAX_FRAMEBUFFERS];
+    let mut fb_count = 0usize;
+    let mut gop_handles_seen = 0usize;
+
+    if let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&GraphicsOutput::GUID)) {
+        gop_handles_seen = handles.len();
+        for &handle in handles.iter() {
+            let Ok(mut gop) = (unsafe {
                 boot::open_protocol::<GraphicsOutput>(
                     OpenProtocolParams {
                         handle,
@@ -180,8 +237,10 @@ pub fn collect_and_exit_boot_services() -> (BootInfo, MemoryMapOwned) {
                     },
                     OpenProtocolAttributes::GetProtocol,
                 )
-            }
-        {
+            }) else {
+                continue;
+            };
+
             let best_mode = gop
                 .modes()
                 .filter(|m| matches!(m.info().pixel_format(), PixelFormat::Bgr | PixelFormat::Rgb))
@@ -195,27 +254,47 @@ pub fn collect_and_exit_boot_services() -> (BootInfo, MemoryMapOwned) {
                     pref + (w * h)
                 });
             if let Some(mode) = best_mode {
-                let _ = gop.set_mode(&mode);
+                let cur = gop.current_mode_info();
+                if mode.info().resolution() != cur.resolution()
+                    || mode.info().pixel_format() != cur.pixel_format()
+                {
+                    let _ = gop.set_mode(&mode);
+                }
             }
+
             let info = gop.current_mode_info();
-            let (w, h) = info.resolution();
-            let stride = info.stride();
             let fmt = match info.pixel_format() {
                 PixelFormat::Rgb => FbPixelFormat::Rgb,
-                _ => FbPixelFormat::Bgr,
+                PixelFormat::Bgr => FbPixelFormat::Bgr,
+                _ => continue,
             };
+            let (w, h) = info.resolution();
+            let stride = info.stride();
             let mut fb = gop.frame_buffer();
-            (
-                fb.as_mut_ptr() as u64,
-                fb.size(),
-                w as u32,
-                h as u32,
-                stride as u32,
-                fmt,
-            )
-        } else {
-            (0, 0, 800, 600, 800, FbPixelFormat::Bgr)
-        };
+            let fb_info = FramebufferInfo {
+                base: fb.as_mut_ptr() as u64,
+                size: fb.size(),
+                width: w as u32,
+                height: h as u32,
+                stride: stride as u32,
+                pixel_format: fmt,
+            };
+            if !fb_info.is_valid() {
+                continue;
+            }
+            if let Some(existing) = framebuffers[..fb_count]
+                .iter_mut()
+                .find(|existing| existing.base == fb_info.base)
+            {
+                existing.size = existing.size.max(fb_info.size);
+                continue;
+            }
+            if fb_count < MAX_FRAMEBUFFERS {
+                framebuffers[fb_count] = fb_info;
+                fb_count += 1;
+            }
+        }
+    }
 
     // 5. Find ACPI RSDP physical address from UEFI Configuration Table
     let rsdp_addr = uefi::system::with_config_table(|entries| {
@@ -234,12 +313,9 @@ pub fn collect_and_exit_boot_services() -> (BootInfo, MemoryMapOwned) {
     let memory_map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
 
     let info = BootInfo {
-        framebuffer_base,
-        framebuffer_size,
-        fb_width,
-        fb_height,
-        fb_stride,
-        pixel_format,
+        framebuffers,
+        fb_count,
+        gop_handles_seen,
         rsdp_addr,
         uefi_mac,
     };

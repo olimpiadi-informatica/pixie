@@ -1,6 +1,6 @@
 use spin::Mutex;
 
-use crate::boot_info::{BootInfo, FbPixelFormat};
+use crate::boot_info::{BootInfo, FbPixelFormat, FramebufferInfo, MAX_FRAMEBUFFERS};
 use crate::font::{FONT_HEIGHT as CHAR_HEIGHT, FONT_WIDTH as CHAR_WIDTH, get_glyph};
 
 pub const COLOR_DARK_BLUE: u32 = 0x0000_0040;
@@ -11,11 +11,8 @@ pub const COLOR_CYAN: u32 = 0x0055_FFFF;
 pub const COLOR_RED: u32 = 0x00FF_5555;
 
 struct RawFbState {
-    fb_base: *mut u32,
-    width: usize,
-    height: usize,
-    stride: usize,
-    is_bgr: bool,
+    fbs: [FramebufferInfo; MAX_FRAMEBUFFERS],
+    fb_count: usize,
     cols: usize,
     rows: usize,
     col: usize,
@@ -26,28 +23,34 @@ unsafe impl Send for RawFbState {}
 
 static RAW_FB: Mutex<Option<RawFbState>> = Mutex::new(None);
 
-impl RawFbState {
-    fn pack_color(&self, rgb: u32) -> u32 {
-        if self.is_bgr {
-            rgb
-        } else {
+fn pack_color(rgb: u32, format: FbPixelFormat) -> u32 {
+    match format {
+        FbPixelFormat::Bgr => rgb,
+        FbPixelFormat::Rgb => {
             let r = (rgb >> 16) & 0xFF;
             let g = (rgb >> 8) & 0xFF;
             let b = rgb & 0xFF;
             (b << 16) | (g << 8) | r
         }
     }
+}
 
+impl RawFbState {
     fn clear(&mut self, bg_rgb: u32) {
-        if self.fb_base.is_null() || self.width == 0 || self.height == 0 || self.stride < self.width
-        {
-            return;
-        }
-        let pixel = self.pack_color(bg_rgb);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                unsafe {
-                    self.fb_base.add(y * self.stride + x).write_volatile(pixel);
+        for fb in &self.fbs[..self.fb_count] {
+            if !fb.is_valid() {
+                continue;
+            }
+            let base = fb.base as *mut u32;
+            let width = fb.width as usize;
+            let height = fb.height as usize;
+            let stride = fb.stride as usize;
+            let pixel = pack_color(bg_rgb, fb.pixel_format);
+            for y in 0..height {
+                for x in 0..width {
+                    unsafe {
+                        base.add(y * stride + x).write_volatile(pixel);
+                    }
                 }
             }
         }
@@ -56,8 +59,7 @@ impl RawFbState {
     }
 
     fn draw_char(&mut self, c: char, fg_rgb: u32, bg_rgb: u32) {
-        if self.fb_base.is_null() || self.width == 0 || self.height == 0 || self.stride < self.width
-        {
+        if self.fb_count == 0 {
             return;
         }
         if c == '\n' {
@@ -81,28 +83,36 @@ impl RawFbState {
             }
         }
 
-        let fg = self.pack_color(fg_rgb);
-        let bg = self.pack_color(bg_rgb);
         let glyph = get_glyph(c);
         let base_x = self.col * CHAR_WIDTH;
         let base_y = self.row * CHAR_HEIGHT;
 
-        for (dy, &row_bits) in glyph.iter().enumerate() {
-            let py = base_y + dy;
-            if py >= self.height {
-                break;
+        for fb in &self.fbs[..self.fb_count] {
+            if !fb.is_valid() {
+                continue;
             }
-            for dx in 0..CHAR_WIDTH {
-                let px = base_x + dx;
-                if px >= self.width {
+            let base = fb.base as *mut u32;
+            let width = fb.width as usize;
+            let height = fb.height as usize;
+            let stride = fb.stride as usize;
+            let fg = pack_color(fg_rgb, fb.pixel_format);
+            let bg = pack_color(bg_rgb, fb.pixel_format);
+
+            for (dy, &row_bits) in glyph.iter().enumerate() {
+                let py = base_y + dy;
+                if py >= height {
                     break;
                 }
-                let bit = (row_bits >> (7 - dx)) & 1;
-                let color = if bit != 0 { fg } else { bg };
-                unsafe {
-                    self.fb_base
-                        .add(py * self.stride + px)
-                        .write_volatile(color);
+                for dx in 0..CHAR_WIDTH {
+                    let px = base_x + dx;
+                    if px >= width {
+                        break;
+                    }
+                    let bit = (row_bits >> (7 - dx)) & 1;
+                    let color = if bit != 0 { fg } else { bg };
+                    unsafe {
+                        base.add(py * stride + px).write_volatile(color);
+                    }
                 }
             }
         }
@@ -118,32 +128,35 @@ impl RawFbState {
 }
 
 pub fn init(boot_info: &BootInfo) {
-    let width = boot_info.fb_width as usize;
-    let height = boot_info.fb_height as usize;
-    let stride = boot_info.fb_stride as usize;
-    let cols = (width / CHAR_WIDTH).max(1);
-    let rows = (height / CHAR_HEIGHT).max(1);
+    let mut fbs = [FramebufferInfo::empty(); MAX_FRAMEBUFFERS];
+    let mut fb_count = 0usize;
+    for &fb in boot_info.framebuffers() {
+        if fb.is_valid() && fb_count < MAX_FRAMEBUFFERS {
+            fbs[fb_count] = fb;
+            fb_count += 1;
+        }
+    }
+    if fb_count == 0 {
+        return;
+    }
+    let (width, height) = boot_info.logical_resolution();
+    let cols = ((width as usize) / CHAR_WIDTH).max(1);
+    let rows = ((height as usize) / CHAR_HEIGHT).max(1);
     let mut state = RawFbState {
-        fb_base: boot_info.framebuffer_base as *mut u32,
-        width,
-        height,
-        stride,
-        is_bgr: matches!(boot_info.pixel_format, FbPixelFormat::Bgr),
+        fbs,
+        fb_count,
         cols,
         rows,
         col: 0,
         row: 0,
     };
-    let valid = !state.fb_base.is_null() && width > 0 && height > 0 && stride >= width;
-    if valid {
-        state.clear(COLOR_DARK_BLUE);
-        state.write_str(
-            "Pixie OS Kernel: Exited UEFI Boot Services\n",
-            COLOR_YELLOW,
-            COLOR_DARK_BLUE,
-        );
-        *RAW_FB.lock() = Some(state);
-    }
+    state.clear(COLOR_DARK_BLUE);
+    state.write_str(
+        "Pixie OS Kernel: Exited UEFI Boot Services\n",
+        COLOR_YELLOW,
+        COLOR_DARK_BLUE,
+    );
+    *RAW_FB.lock() = Some(state);
 }
 
 pub fn clear_screen(bg: u32) {
