@@ -10,8 +10,8 @@ use crate::input::KeyEvent;
 use crate::xhci::{
     CC_BABBLE_DETECTED, CC_DATA_BUFFER_ERROR, CC_SHORT_PACKET, CC_STALL_ERROR, CC_SUCCESS,
     CC_USB_TX_ERROR, CTRL_BUF_SIZE, DEV_OFF_EP_RING, DEV_OFF_OUT_CTX, EP_TYPE_INT_IN,
-    EndpointConfig, RING_SIZE, RingState, SharedXhci, XhciController, compute_xhci_interval,
-    endpoint_dci,
+    EndpointConfig, RING_SIZE, RingState, SharedXhci, UsbPortTarget, XhciController,
+    compute_xhci_interval, endpoint_dci,
 };
 
 const HID_MOD_LCTRL: u8 = 1 << 0;
@@ -123,7 +123,6 @@ struct HidMatch {
     ep_dci: u8,
     int_mps: u16,
     b_interval: u8,
-    is_boot_kbd: bool,
 }
 
 fn find_hid_keyboard_interface(cfg_buf: &[u8], allow_fallback_hid: bool) -> Option<HidMatch> {
@@ -169,7 +168,6 @@ fn find_hid_keyboard_interface(cfg_buf: &[u8], allow_fallback_hid: bool) -> Opti
                             ep_dci: endpoint_dci(ep_addr),
                             int_mps: mps,
                             b_interval,
-                            is_boot_kbd,
                         };
                         if is_boot_kbd {
                             return Some(m);
@@ -188,6 +186,41 @@ fn find_hid_keyboard_interface(cfg_buf: &[u8], allow_fallback_hid: bool) -> Opti
     best_fallback
 }
 
+/// Parse a USB Hub Configuration Descriptor to extract `(config_val, Option<(ep_dci, mps, b_interval)>)`.
+fn find_hub_interrupt_endpoint(cfg_buf: &[u8]) -> (u8, Option<(u8, u16, u8)>) {
+    if cfg_buf.len() < 9 || cfg_buf[1] != 2 {
+        return (1, None);
+    }
+    let total_len = (u16::from_le_bytes([cfg_buf[2], cfg_buf[3]]) as usize).min(cfg_buf.len());
+    let config_val = cfg_buf[5].max(1);
+    let mut off = 0usize;
+    let mut in_hub_iface = false;
+    while off + 2 <= total_len {
+        let len = cfg_buf[off] as usize;
+        let dtype = cfg_buf[off + 1];
+        if len < 2 || off + len > total_len {
+            break;
+        }
+        match dtype {
+            4 if len >= 9 => {
+                in_hub_iface = cfg_buf[off + 5] == 0x09;
+            }
+            5 if len >= 7 && in_hub_iface => {
+                let ep_addr = cfg_buf[off + 2];
+                let bm_attr = cfg_buf[off + 3];
+                if (ep_addr & 0x80) != 0 && (bm_attr & 0x03) == 3 {
+                    let mps = u16::from_le_bytes([cfg_buf[off + 4], cfg_buf[off + 5]]) & 0x07FF;
+                    let b_interval = cfg_buf[off + 6];
+                    return (config_val, Some((endpoint_dci(ep_addr), mps, b_interval)));
+                }
+            }
+            _ => {}
+        }
+        off += len;
+    }
+    (config_val, None)
+}
+
 struct XhciKeyboardInner {
     slot_dma: ManuallyDrop<DmaBuffer>,
     report_dma: ManuallyDrop<DmaBuffer>,
@@ -195,7 +228,7 @@ struct XhciKeyboardInner {
     int_ring: RingState,
     expected_trb_phys: u64,
     report_len: usize,
-    port_num: u8,
+    port_target: UsbPortTarget,
     slot_id: u8,
     int_dci: u8,
     prev_report: [u8; 8],
@@ -237,7 +270,8 @@ impl<H: Hal> XhciKeyboard<H> {
         Self::attach(ctrl).await
     }
 
-    /// Attach a USB HID Boot Keyboard on a shared xHCI host controller.
+    /// Attach a USB HID Boot Keyboard on a shared xHCI host controller,
+    /// scanning both root hub ports and downstream ports of attached USB hubs.
     pub async fn attach(ctrl: SharedXhci<H>) -> Result<Self> {
         // Two-pass scan: Pass 1 looks strictly for Boot Keyboard (03/01/01),
         // Pass 2 allows non-mouse HID keyboards on any unclaimed port.
@@ -247,12 +281,30 @@ impl<H: Hal> XhciKeyboard<H> {
                 g.caps().max_ports
             };
             for port_num in 1..=max_ports {
+                let target = UsbPortTarget::Root(port_num);
                 let mut g = ctrl.lock().await;
-                if g.is_port_claimed(port_num) {
+                if g.is_target_claimed(target) {
                     continue;
                 }
                 if let Some(kbd) =
-                    Self::try_probe_port(&mut g, &ctrl, port_num, allow_fallback_hid)?
+                    Self::try_probe_target(&mut g, &ctrl, target, allow_fallback_hid)?
+                {
+                    return Ok(kbd);
+                }
+            }
+            let mut child_idx = 0usize;
+            loop {
+                let mut g = ctrl.lock().await;
+                if child_idx >= g.hub_child_count() {
+                    break;
+                }
+                let target = UsbPortTarget::HubChild(child_idx);
+                child_idx += 1;
+                if g.is_target_claimed(target) {
+                    continue;
+                }
+                if let Some(kbd) =
+                    Self::try_probe_target(&mut g, &ctrl, target, allow_fallback_hid)?
                 {
                     return Ok(kbd);
                 }
@@ -261,13 +313,13 @@ impl<H: Hal> XhciKeyboard<H> {
         Err(Error::msg("No USB HID keyboard found on xHCI ports"))
     }
 
-    fn try_probe_port(
+    fn try_probe_target(
         g: &mut XhciController<H>,
         ctrl_arc: &SharedXhci<H>,
-        port_num: u8,
+        target: UsbPortTarget,
         allow_fallback_hid: bool,
     ) -> Result<Option<Self>> {
-        let Ok(speed) = g.ensure_port_ready(port_num) else {
+        let Ok(speed) = g.ensure_target_ready(target) else {
             return Ok(None);
         };
         let Ok(slot_id) = g.enable_slot() else {
@@ -281,7 +333,7 @@ impl<H: Hal> XhciKeyboard<H> {
             }
         };
         let mut ep0_ring = RingState::new();
-        if g.address_device(slot_id, port_num, speed, &mut slot_dma, &mut ep0_ring)
+        if g.address_device_at(slot_id, target, speed, &mut slot_dma, &mut ep0_ring)
             .is_err()
         {
             let _ = g.disable_slot(slot_id);
@@ -303,19 +355,66 @@ impl<H: Hal> XhciKeyboard<H> {
             }
         }
 
-        // Read Device Descriptor (for bNumConfigurations)
+        // Read Device Descriptor (for bDeviceClass and bNumConfigurations)
         let mut dev_desc = [0u8; 18];
         let setup_dev = [0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 18, 0x00];
-        let num_cfgs = match g.control_in(
-            slot_id,
-            &mut slot_dma,
-            &mut ep0_ring,
-            setup_dev,
-            &mut dev_desc,
-        ) {
-            Ok(n) if n >= 18 && dev_desc[1] == 1 => dev_desc[17].clamp(1, 8),
-            _ => 1,
+        let dev_desc_ok = matches!(
+            g.control_in(
+                slot_id,
+                &mut slot_dma,
+                &mut ep0_ring,
+                setup_dev,
+                &mut dev_desc,
+            ),
+            Ok(n) if n >= 18 && dev_desc[1] == 1
+        );
+        let num_cfgs = if dev_desc_ok {
+            dev_desc[17].clamp(1, 8)
+        } else {
+            1
         };
+
+        // If this device is a USB Hub (bDeviceClass == 0x09), configure it as an xHCI Hub and
+        // register its connected downstream ports so the hub-child loop probes them next.
+        if dev_desc_ok && dev_desc[4] == 0x09 {
+            let mut cfg_buf = [0u8; CTRL_BUF_SIZE];
+            let setup_hdr = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 9, 0x00];
+            let (cfg_val, int_ep) = match g.control_in(
+                slot_id,
+                &mut slot_dma,
+                &mut ep0_ring,
+                setup_hdr,
+                &mut cfg_buf[..9],
+            ) {
+                Ok(n) if n >= 9 && cfg_buf[1] == 2 => {
+                    let total_len = (u16::from_le_bytes([cfg_buf[2], cfg_buf[3]]) as usize)
+                        .clamp(9, CTRL_BUF_SIZE);
+                    if total_len > 9 {
+                        let len_le = (total_len as u16).to_le_bytes();
+                        let setup_full = [0x80, 0x06, 0x00, 0x02, 0x00, 0x00, len_le[0], len_le[1]];
+                        match g.control_in(
+                            slot_id,
+                            &mut slot_dma,
+                            &mut ep0_ring,
+                            setup_full,
+                            &mut cfg_buf[..total_len],
+                        ) {
+                            Ok(fn_len) => {
+                                find_hub_interrupt_endpoint(&cfg_buf[..fn_len.min(total_len)])
+                            }
+                            Err(_) => (cfg_buf[5].max(1), None),
+                        }
+                    } else {
+                        find_hub_interrupt_endpoint(&cfg_buf[..n])
+                    }
+                }
+                _ => (1, None),
+            };
+            let _ = g.attach_hub_from_addressed_slot(
+                target, speed, slot_id, slot_dma, ep0_ring, cfg_val, int_ep,
+            );
+            return Ok(None);
+        }
 
         let mut matched: Option<HidMatch> = None;
         let mut cfg_buf = [0u8; CTRL_BUF_SIZE];
@@ -376,14 +475,9 @@ impl<H: Hal> XhciKeyboard<H> {
             return Ok(None);
         }
 
-        // HID SET_PROTOCOL(Boot = 0)
+        // HID SET_PROTOCOL(Boot = 0) — best-effort (some KVM/CH9329 HID bridges STALL it)
         let setup_set_proto = [0x21, 0x0B, 0x00, 0x00, hid.iface_num, 0x00, 0x00, 0x00];
-        let proto_res = g.control_out(slot_id, &mut slot_dma, &mut ep0_ring, setup_set_proto, &[]);
-        if proto_res.is_err() && hid.is_boot_kbd {
-            let _ = g.disable_slot(slot_id);
-            g.hal().free_dma(slot_dma);
-            return Ok(None);
-        }
+        let _ = g.control_out(slot_id, &mut slot_dma, &mut ep0_ring, setup_set_proto, &[]);
 
         // HID SET_IDLE(0) — optional per HID spec (some keyboards STALL it cleanly)
         let setup_set_idle = [0x21, 0x0A, 0x00, 0x00, hid.iface_num, 0x00, 0x00, 0x00];
@@ -441,7 +535,7 @@ impl<H: Hal> XhciKeyboard<H> {
             true,
         );
         g.ring_doorbell(slot_id, hid.ep_dci as u32);
-        let _ = g.claim_port(port_num);
+        let _ = g.claim_target(target);
 
         // Sanity zero of Output Context isn't overwritten later
         let _ = DEV_OFF_OUT_CTX;
@@ -455,7 +549,7 @@ impl<H: Hal> XhciKeyboard<H> {
                 int_ring,
                 expected_trb_phys: trb_phys,
                 report_len,
-                port_num,
+                port_target: target,
                 slot_id,
                 int_dci: hid.ep_dci,
                 prev_report: [0; 8],
@@ -551,7 +645,7 @@ impl<H: Hal> Drop for XhciKeyboard<H> {
     fn drop(&mut self) {
         if let Some(mut g) = self.ctrl.try_lock() {
             let disabled = g.disable_slot(self.inner.slot_id).is_ok() || g.is_halted();
-            g.release_port(self.inner.port_num);
+            g.release_target(self.inner.port_target);
             if disabled {
                 let slot_dma = unsafe { ManuallyDrop::take(&mut self.inner.slot_dma) };
                 let report_dma = unsafe { ManuallyDrop::take(&mut self.inner.report_dma) };

@@ -103,6 +103,7 @@ enum PortDevice {
     Disconnected,
     HidMouse,
     HidKeyboard { ep_addr: u8 },
+    Usb2Hub { child_port: u8, child_ep_addr: u8 },
 }
 
 struct XhciSimState {
@@ -133,10 +134,14 @@ struct XhciSimState {
     next_slot_id: u8,
     disabled_slots: Vec<u8>,
     slot_port: [usize; 16],
+    slot_route: [u32; 16],
+    slot_tt: [u32; 16],
+    slot_is_hub: [bool; 16],
+    slot_hub_num_ports: [u8; 16],
+    hub_powered_ports: u16,
+    hub_reset_ports: u16,
 
-    ep0_ring_phys: u64,
-    ep0_deq_idx: usize,
-    ep0_cycle: u32,
+    ep0_rings: [(u64, usize, u32); 16],
 
     int_ep_ring_phys: u64,
     int_ep_deq_idx: usize,
@@ -176,9 +181,13 @@ impl XhciSimState {
             next_slot_id: 0,
             disabled_slots: Vec::new(),
             slot_port: [0; 16],
-            ep0_ring_phys: 0,
-            ep0_deq_idx: 0,
-            ep0_cycle: 1,
+            slot_route: [0; 16],
+            slot_tt: [0; 16],
+            slot_is_hub: [false; 16],
+            slot_hub_num_ports: [0; 16],
+            hub_powered_ports: 0,
+            hub_reset_ports: 0,
+            ep0_rings: [(0, 0, 1); 16],
             int_ep_ring_phys: 0,
             int_ep_deq_idx: 0,
             int_ep_cycle: 1,
@@ -297,12 +306,37 @@ impl XhciSimState {
                         "Input Context {:#x} must be 4 KiB page-aligned",
                         param
                     );
-                    // Read Root Hub Port Number from Slot Context (offset 32B, dword 1 bits 23:16)
+                    // Read Slot Context DW0/DW1/DW2 (offset 32B)
+                    let slot_dw0 =
+                        u32::from_le_bytes(self.dma.slice(param + 32, 4).try_into().unwrap());
                     let slot_dw1 =
                         u32::from_le_bytes(self.dma.slice(param + 36, 4).try_into().unwrap());
+                    let slot_dw2 =
+                        u32::from_le_bytes(self.dma.slice(param + 40, 4).try_into().unwrap());
                     let port_num = ((slot_dw1 >> 16) & 0xFF) as usize;
-                    if (slot_id as usize) < self.slot_port.len() && port_num > 0 {
-                        self.slot_port[slot_id as usize] = port_num;
+                    if (slot_id as usize) < self.slot_port.len() {
+                        if port_num > 0 {
+                            self.slot_port[slot_id as usize] = port_num;
+                        }
+                        if trb_type == 11 {
+                            self.slot_route[slot_id as usize] = slot_dw0 & 0x000F_FFFF;
+                            self.slot_tt[slot_id as usize] = slot_dw2 & 0xFFFF;
+                            // Mirror Slot Context into Output Device Context (via DCBAA[slot_id])
+                            let out_ctx = u64::from_le_bytes(
+                                self.dma
+                                    .slice(self.dcbaap + (slot_id as u64) * 8, 8)
+                                    .try_into()
+                                    .unwrap(),
+                            );
+                            if out_ctx >= XHCI_DMA_BASE {
+                                let slot_bytes = self.dma.slice(param + 32, 32).to_vec();
+                                self.dma.slice_mut(out_ctx, 32).copy_from_slice(&slot_bytes);
+                            }
+                        } else if (slot_dw0 & (1 << 26)) != 0 {
+                            self.slot_is_hub[slot_id as usize] = true;
+                            self.slot_hub_num_ports[slot_id as usize] =
+                                ((slot_dw1 >> 24) & 0xFF) as u8;
+                        }
                     }
                     for ctx_idx in 2..32 {
                         let ep_ctx_phys = param + (ctx_idx * 32) as u64;
@@ -314,11 +348,9 @@ impl XhciSimState {
                             let tr_deq = tr_raw & !0xF;
                             let dcs = (tr_raw & 1) as u32;
                             if tr_deq >= XHCI_DMA_BASE {
-                                if ep_type == 4 {
-                                    self.ep0_ring_phys = tr_deq;
-                                    self.ep0_deq_idx = 0;
-                                    self.ep0_cycle = dcs;
-                                } else if ep_type == 7 {
+                                if ep_type == 4 && (slot_id as usize) < self.ep0_rings.len() {
+                                    self.ep0_rings[slot_id as usize] = (tr_deq, 0, dcs);
+                                } else if ep_type == 7 && !self.slot_is_hub[slot_id as usize] {
                                     self.int_ep_ring_phys = tr_deq;
                                     self.int_ep_deq_idx = 0;
                                     self.int_ep_cycle = dcs;
@@ -345,33 +377,51 @@ impl XhciSimState {
     }
 
     fn complete_control_transfers(&mut self, slot_id: u8) {
-        let ring = self.ep0_ring_phys;
-        let mut idx = self.ep0_deq_idx;
-        let mut cyc = self.ep0_cycle;
+        let (ring, mut idx, mut cyc) = self.ep0_rings[slot_id as usize];
         while let Some((_, setup_trb)) = self.next_ring_trb(ring, &mut idx, &mut cyc) {
             let setup: [u8; 8] = setup_trb[0..8].try_into().unwrap();
             let w_len = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+            let port_num = self
+                .slot_port
+                .get(slot_id as usize)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            let route = self.slot_route[slot_id as usize];
+            let port_dev = match (self.ports[port_num - 1], route) {
+                (
+                    PortDevice::Usb2Hub {
+                        child_port,
+                        child_ep_addr,
+                    },
+                    r,
+                ) if r == child_port as u32 => PortDevice::HidKeyboard {
+                    ep_addr: child_ep_addr,
+                },
+                (dev, _) => dev,
+            };
             if w_len > 0 {
                 let (_, data_trb) = self
                     .next_ring_trb(ring, &mut idx, &mut cyc)
                     .expect("Missing EP0 Data Stage TRB");
                 let data_buf_phys = u64::from_le_bytes(data_trb[0..8].try_into().unwrap());
                 if (setup[0] & 0x80) != 0 {
-                    let port_num = self
-                        .slot_port
-                        .get(slot_id as usize)
-                        .copied()
-                        .unwrap_or(1)
-                        .max(1);
-                    let port_dev = self.ports[port_num - 1];
                     self.fill_usb_descriptor(port_dev, setup, data_buf_phys);
+                }
+            } else if setup[0] == 0x23 && setup[1] == 0x03 {
+                // Hub SET_FEATURE on downstream port
+                let feature = setup[2];
+                let hp = setup[4];
+                if feature == 8 {
+                    self.hub_powered_ports |= 1u16 << hp;
+                } else if feature == 4 {
+                    self.hub_reset_ports |= 1u16 << hp;
                 }
             }
             let (st_phys, _) = self
                 .next_ring_trb(ring, &mut idx, &mut cyc)
                 .expect("Missing EP0 Status Stage TRB");
-            self.ep0_deq_idx = idx;
-            self.ep0_cycle = cyc;
+            self.ep0_rings[slot_id as usize] = (ring, idx, cyc);
             let comp_status = 1u32 << 24;
             let comp_ctrl = ((slot_id as u32) << 24) | (1u32 << 16) | (32u32 << 10);
             self.post_event_trb(st_phys, comp_status, comp_ctrl);
@@ -379,16 +429,59 @@ impl XhciSimState {
     }
 
     fn fill_usb_descriptor(&mut self, port_dev: PortDevice, setup: [u8; 8], data_buf_phys: u64) {
+        let bm_req = setup[0];
         let b_request = setup[1];
         let w_value = u16::from_le_bytes([setup[2], setup[3]]);
+        let w_index = u16::from_le_bytes([setup[4], setup[5]]);
         let w_len = u16::from_le_bytes([setup[6], setup[7]]) as usize;
         let desc_type = (w_value >> 8) as u8;
+        if bm_req == 0xA0 && b_request == 0x06 && desc_type == 0x29 {
+            // USB 2.0 Hub Descriptor: 4 ports, TTT=1, bPwrOn2PwrGood=50 (100ms)
+            let hub_desc: [u8; 9] = [9, 0x29, 4, 0x29, 0x00, 50, 100, 0x00, 0xFF];
+            let n = w_len.min(9);
+            self.dma
+                .slice_mut(data_buf_phys, n)
+                .copy_from_slice(&hub_desc[..n]);
+            return;
+        }
+        if bm_req == 0xA3 && b_request == 0x00 {
+            // Hub GET_PORT_STATUS(w_index = port)
+            let hp = (w_index & 0xFF) as u8;
+            let mut st = 0x0100u16; // PORT_POWER
+            let mut chg = 0u16;
+            if let PortDevice::Usb2Hub { child_port, .. } = port_dev
+                && hp == child_port
+                && (self.hub_powered_ports & (1u16 << hp)) != 0
+            {
+                st |= 0x0001; // PORT_CONNECTION (Full-Speed: neither LS bit9 nor HS bit10 set)
+                if (self.hub_reset_ports & (1u16 << hp)) != 0 {
+                    st |= 0x0002; // PORT_ENABLE
+                    chg |= 0x0010; // C_PORT_RESET
+                }
+            }
+            let bytes = [
+                (st & 0xFF) as u8,
+                (st >> 8) as u8,
+                (chg & 0xFF) as u8,
+                (chg >> 8) as u8,
+            ];
+            let n = w_len.min(4);
+            self.dma
+                .slice_mut(data_buf_phys, n)
+                .copy_from_slice(&bytes[..n]);
+            return;
+        }
         if b_request == 0x06 {
             match desc_type {
                 1 => {
+                    let dev_class = if matches!(port_dev, PortDevice::Usb2Hub { .. }) {
+                        0x09u8
+                    } else {
+                        0x00u8
+                    };
                     let dev_desc: [u8; 18] = [
-                        18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 8, 0x34, 0x12, 0x01, 0x00, 0x00, 0x01,
-                        1, 2, 0, 1,
+                        18, 1, 0x00, 0x02, dev_class, 0x00, 0x01, 8, 0x34, 0x12, 0x01, 0x00, 0x00,
+                        0x01, 1, 2, 0, 1,
                     ];
                     let n = w_len.min(18);
                     self.dma
@@ -396,10 +489,25 @@ impl XhciSimState {
                         .copy_from_slice(&dev_desc[..n]);
                 }
                 2 => {
+                    if matches!(port_dev, PortDevice::Usb2Hub { .. }) {
+                        let hub_cfg: [u8; 25] = [
+                            // Config (9B)
+                            9, 2, 25, 0, 1, 1, 0, 0xE0, 50,
+                            // Hub Interface (9B): Class=9 (Hub)
+                            9, 4, 0, 0, 1, 0x09, 0x00, 0x00, 0,
+                            // Endpoint (7B): Interrupt IN 0x81, mps=1, bInterval=12
+                            7, 5, 0x81, 0x03, 1, 0, 12,
+                        ];
+                        let n = w_len.min(25);
+                        self.dma
+                            .slice_mut(data_buf_phys, n)
+                            .copy_from_slice(&hub_cfg[..n]);
+                        return;
+                    }
                     let (proto, ep_addr) = match port_dev {
                         PortDevice::HidMouse => (0x02u8, 0x81u8),
                         PortDevice::HidKeyboard { ep_addr } => (0x01u8, ep_addr),
-                        PortDevice::Disconnected => (0x00u8, 0x81u8),
+                        PortDevice::Disconnected | PortDevice::Usb2Hub { .. } => (0x00u8, 0x81u8),
                     };
                     let cfg_desc: [u8; 34] = [
                         // Config (9B)
@@ -741,6 +849,83 @@ fn test_xhci_keyboard_skips_mouse_on_port1_scratchpads_and_custom_dci() {
         st.dma.freed_pages(),
         alloc_pages,
         "Drop must free all control and scratchpad DMA pages"
+    );
+}
+
+#[test]
+fn test_xhci_keyboard_behind_usb2_hub_tt_and_ctrl_alt_del() {
+    // Port 2 = High-Speed USB 2.0 Hub (4 ports) with a Full-Speed Boot Keyboard (CH9329-like)
+    // attached on downstream hub port 3 (EP1 IN = 0x81).
+    let hal = MockXhciHal::with_ports(
+        [
+            PortDevice::Disconnected,
+            PortDevice::Usb2Hub {
+                child_port: 3,
+                child_ep_addr: 0x81,
+            },
+            PortDevice::Disconnected,
+            PortDevice::Disconnected,
+        ],
+        0,
+    );
+
+    let mut kbd = block_on(XhciKeyboard::new(XHCI_BASE, hal.clone()))
+        .expect("XhciKeyboard::new should enumerate USB 2.0 hub and bind downstream HID keyboard");
+
+    let alloc_pages = {
+        let st = hal.state.lock().unwrap();
+        assert!(
+            st.slot_is_hub[1],
+            "Hub slot 1 must have Slot Context Hub bit (bit 26) configured"
+        );
+        assert_eq!(
+            st.slot_hub_num_ports[1], 4,
+            "Hub slot 1 must advertise 4 downstream ports"
+        );
+        assert_ne!(
+            st.hub_powered_ports & (1 << 3),
+            0,
+            "Hub downstream port 3 must receive SET_FEATURE(PORT_POWER)"
+        );
+        assert_ne!(
+            st.hub_reset_ports & (1 << 3),
+            0,
+            "Hub downstream port 3 must receive SET_FEATURE(PORT_RESET)"
+        );
+        assert_eq!(
+            st.configured_slot, 2,
+            "Downstream keyboard must be addressed on slot 2"
+        );
+        assert_eq!(
+            st.slot_port[2], 2,
+            "Downstream keyboard Root Hub Port Number must remain root port 2"
+        );
+        assert_eq!(
+            st.slot_route[2], 3,
+            "Downstream keyboard Route String must encode hub port 3"
+        );
+        // TT Hub Slot ID = 1 (bits 7:0), TT Port Number = 3 (bits 15:8) for FS behind HS hub
+        assert_eq!(
+            st.slot_tt[2],
+            (1u32) | (3u32 << 8),
+            "Full-Speed device behind High-Speed hub must program TT Hub Slot ID and TT Port Number"
+        );
+        st.dma.allocated_pages()
+    };
+
+    // Inject Ctrl+Alt+Del (LCTRL|LALT = 0x05, Delete = 0x4C) from the hub-attached keyboard
+    hal.state
+        .lock()
+        .unwrap()
+        .inject_hid_report([0x05, 0x00, 0x4C, 0, 0, 0, 0, 0]);
+    assert_eq!(kbd.poll_key(), Some(KeyEvent::CtrlAltDel));
+
+    drop(kbd);
+    let st = hal.state.lock().unwrap();
+    assert_eq!(
+        st.dma.freed_pages(),
+        alloc_pages,
+        "Drop must free controller, hub, and downstream keyboard DMA pages"
     );
 }
 
