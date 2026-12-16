@@ -1,3 +1,4 @@
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::time::Duration;
 use spin::Mutex;
@@ -13,10 +14,13 @@ use pixie_drivers::input::ps2::Ps2Keyboard;
 use pixie_drivers::input::serial::{COM1_PORT, SerialPort};
 use pixie_drivers::input::xhci::XhciKeyboard;
 
+const KEY_QUEUE_CAP: usize = 64;
+
 struct InputDevices {
     ps2: Ps2Keyboard<NativeHal>,
     serial: SerialPort<NativeHal>,
     xhci: Vec<XhciKeyboard<NativeHal>>,
+    queue: VecDeque<Key>,
 }
 
 static INPUT_DEVICES: Mutex<Option<InputDevices>> = Mutex::new(None);
@@ -27,12 +31,29 @@ pub async fn init() {
     let mut xhci = Vec::new();
 
     for ctrl in crate::usb::controllers() {
-        if let Ok(kbd) = XhciKeyboard::attach(ctrl.clone()).await {
-            xhci.push(kbd);
+        for _ in 0..8 {
+            match XhciKeyboard::attach(ctrl.clone()).await {
+                Ok(kbd) => xhci.push(kbd),
+                Err(_) => break,
+            }
         }
     }
 
-    *INPUT_DEVICES.lock() = Some(InputDevices { ps2, serial, xhci });
+    *INPUT_DEVICES.lock() = Some(InputDevices {
+        ps2,
+        serial,
+        xhci,
+        queue: VecDeque::with_capacity(KEY_QUEUE_CAP),
+    });
+
+    // Continuously poll input devices in the background so Ctrl+Alt+Del triggers an
+    // immediate reboot even when no task is currently awaiting `read_key()`.
+    Executor::spawn("[input_poll]", async {
+        loop {
+            drain_inputs();
+            Executor::sleep(Duration::from_millis(10)).await;
+        }
+    });
 }
 
 fn translate_event(ev: KeyEvent) -> Option<Key> {
@@ -72,14 +93,31 @@ fn poll_devs(devs: &mut InputDevices) -> Option<Key> {
     None
 }
 
-fn poll_key_once() -> Option<Key> {
+fn drain_inputs() {
     let mut guard = INPUT_DEVICES.lock();
-    poll_devs(guard.as_mut()?)
+    let Some(devs) = guard.as_mut() else {
+        return;
+    };
+    for _ in 0..32 {
+        let Some(k) = poll_devs(devs) else {
+            break;
+        };
+        if devs.queue.len() >= KEY_QUEUE_CAP {
+            devs.queue.pop_front();
+        }
+        devs.queue.push_back(k);
+    }
+}
+
+fn pop_key_once() -> Option<Key> {
+    drain_inputs();
+    let mut guard = INPUT_DEVICES.lock();
+    guard.as_mut()?.queue.pop_front()
 }
 
 pub async fn read_key() -> Result<Key> {
     loop {
-        if let Some(k) = poll_key_once() {
+        if let Some(k) = pop_key_once() {
             return Ok(k);
         }
         Executor::sleep(Duration::from_millis(10)).await;
