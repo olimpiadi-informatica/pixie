@@ -44,6 +44,9 @@ struct E1000SimState {
     tdh: u32,
     tdt: u32,
     txdctl: u32,
+    txdctl1: u32,
+    tarc0: u32,
+    tarc1: u32,
     rfctl: u32,
     ral0: u32,
     rah0: u32,
@@ -58,6 +61,8 @@ struct E1000SimState {
     pch_stuck_tdh: Option<u32>,
     auto_complete_tx: bool,
     ctrl_rst_asserted: bool,
+    phy_rst_asserted: bool,
+    rxdctl_written: bool,
     rxdctl_enabled_before_rctl_en: bool,
     tctl_disabled_after_enable: bool,
     tctl_was_enabled: bool,
@@ -89,6 +94,9 @@ impl E1000SimState {
             tdh: initial_tdh,
             tdt: initial_tdh,
             txdctl: 0,
+            txdctl1: 0,
+            tarc0: 0x2000_0403,
+            tarc1: 0x0000_0403,
             rfctl: RFCTL_EXSTEN, // Pre-set EXSTEN (bit 15) as UEFI UNDI often leaves it
             ral0,
             rah0,
@@ -102,6 +110,8 @@ impl E1000SimState {
             pch_stuck_tdh,
             auto_complete_tx,
             ctrl_rst_asserted: false,
+            phy_rst_asserted: false,
+            rxdctl_written: false,
             rxdctl_enabled_before_rctl_en: false,
             tctl_disabled_after_enable: false,
             tctl_was_enabled: false,
@@ -223,6 +233,9 @@ impl E1000SimState {
             0x3810 => self.tdh,
             0x3818 => self.tdt,
             0x3828 => self.txdctl,
+            0x3840 => self.tarc0,
+            0x3928 => self.txdctl1,
+            0x3940 => self.tarc1,
             0x5008 => self.rfctl,
             0x5400 => self.ral0,
             0x5404 => self.rah0,
@@ -242,6 +255,9 @@ impl E1000SimState {
             0x0000 => {
                 if (val & CTRL_RST) != 0 {
                     self.ctrl_rst_asserted = true;
+                }
+                if (val & (1 << 31)) != 0 {
+                    self.phy_rst_asserted = true;
                 }
                 self.ctrl = val & !CTRL_RST;
             }
@@ -288,7 +304,10 @@ impl E1000SimState {
                     self.rdt = val;
                 }
             }
-            0x2828 => self.rxdctl = val,
+            0x2828 => {
+                self.rxdctl_written = true;
+                self.rxdctl = val;
+            }
             0x3800 => self.tdbal = val,
             0x3804 => self.tdbah = val,
             0x3808 => self.tdlen = val,
@@ -309,6 +328,9 @@ impl E1000SimState {
                 }
             }
             0x3828 => self.txdctl = val,
+            0x3840 => self.tarc0 = val,
+            0x3928 => self.txdctl1 = val,
+            0x3940 => self.tarc1 = val,
             0x5008 => self.rfctl = val,
             0x5400 => self.ral0 = val,
             0x5404 => self.rah0 = val,
@@ -627,4 +649,76 @@ fn test_e1000_eeprom_mac_and_fallback_mac() {
     hal_local.state.lock().unwrap().status = 0xFFFF_FFFF;
     assert!(!dev_local.is_link_up());
     assert!(E1000Device::new(make_pci(0x100E), MMIO_BASE, None, hal_local).is_err());
+}
+
+#[test]
+fn test_e1000_i219_mac_reset_mulr_and_rxdctl_preserved() {
+    // Simulate Intel I219-LM (0x1A1C, PCH-ADP) after UEFI UNDI shutdown:
+    // TCTL has MULR (bit 28) set, RXDCTL is at reset default 0x0001_0000.
+    let hal = MockE1000Hal::new(0x46B9_582C, 0x8000_8394, None, true);
+    {
+        let mut st = hal.state.lock().unwrap();
+        st.tctl = 0x3003_F0F8;
+        st.rxdctl = 0x0001_0000;
+        st.fextnvm11 = 0xC321_C1C2;
+    }
+
+    let mut dev = E1000Device::new(make_pci(0x1A1C), MMIO_BASE, None, hal.clone())
+        .expect("I219 E1000Device::new should succeed");
+    assert_eq!(dev.mac_address(), [0x2C, 0x58, 0xB9, 0x46, 0x94, 0x83]);
+
+    {
+        let st = hal.state.lock().unwrap();
+        assert!(
+            st.ctrl_rst_asserted,
+            "I219 must issue MAC-only CTRL.RST to flush UEFI UNDI descriptor FIFOs"
+        );
+        assert!(
+            !st.phy_rst_asserted,
+            "I219 must NOT assert CTRL.PHY_RST during MAC reset"
+        );
+        assert!(
+            !st.rxdctl_written,
+            "I219 must leave RXDCTL at hardware default to avoid RX prefetch ring skew"
+        );
+        assert_ne!(
+            st.fextnvm11 & (1 << 13),
+            0,
+            "I219 must set FEXTNVM11.DISABLE_MULR_FIX (bit 13)"
+        );
+        assert_ne!(
+            st.tctl & (1 << 28),
+            0,
+            "I219 must preserve TCTL.MULR (bit 28) to avoid TX DMA stalls"
+        );
+        assert_eq!(
+            st.tarc1 & (1 << 10),
+            0,
+            "TARC1 must keep TX queue 1 disabled (bit 10 clear)"
+        );
+        assert_eq!(
+            st.tarc1 & (1 << 28),
+            0,
+            "TARC1 bit 28 must be cleared when TCTL.MULR is set"
+        );
+        assert_eq!(
+            st.txdctl, 0x0141_001F,
+            "I219 TXDCTL(0) must use ich8lan writeback/prefetch thresholds"
+        );
+        assert_eq!(
+            st.txdctl1, st.txdctl,
+            "I219 TXDCTL(1) must mirror TXDCTL(0) per e1000e erratum"
+        );
+    }
+
+    // Verify TX and RX work cleanly end-to-end
+    let tx_pkt = b"i219-dhcp-discover-payload";
+    dev.transmit(tx_pkt).expect("I219 TX should succeed");
+    assert_eq!(hal.state.lock().unwrap().transmitted_packets[0].1, tx_pkt);
+
+    let rx_pkt = b"i219-dhcp-offer-payload";
+    hal.state.lock().unwrap().inject_rx_packet(rx_pkt);
+    let mut buf = [0u8; 256];
+    let n = dev.receive(&mut buf).expect("I219 RX should return packet");
+    assert_eq!(&buf[..n], rx_pkt);
 }

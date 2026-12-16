@@ -11,18 +11,22 @@ pub use crate::net::intel::{BUFFER_SIZE, NUM_RX_DESC, NUM_TX_DESC, RxDesc, TxDes
 const REG_CTRL: u64 = 0x0000;
 const REG_STATUS: u64 = 0x0008;
 const REG_EERD: u64 = 0x0014;
+const REG_CTRL_EXT: u64 = 0x0018;
 const REG_ICR: u64 = 0x00C0;
 const REG_IMC: u64 = 0x00D8;
 const REG_RCTL: u64 = 0x0100;
 const REG_TCTL: u64 = 0x0400;
 const REG_TIPG: u64 = 0x0410;
 const REG_EXTCNF_CTRL: u64 = 0x0F00;
+const REG_IOSFPC: u64 = 0x0F28;
 const REG_RDBAL: u64 = 0x2800;
 const REG_RDBAH: u64 = 0x2804;
 const REG_RDLEN: u64 = 0x2808;
 const REG_RDH: u64 = 0x2810;
 const REG_RDT: u64 = 0x2818;
+const REG_RDTR: u64 = 0x2820;
 const REG_RXDCTL: u64 = 0x2828;
+const REG_RADV: u64 = 0x282C;
 const REG_TDBAL: u64 = 0x3800;
 const REG_TDBAH: u64 = 0x3804;
 const REG_TDLEN: u64 = 0x3808;
@@ -35,6 +39,7 @@ const REG_MPC: u64 = 0x4010;
 const REG_GPRC: u64 = 0x4074;
 const REG_GPTC: u64 = 0x4080;
 const REG_RNBC: u64 = 0x40A0;
+const REG_RXCSUM: u64 = 0x5000;
 const REG_RFCTL: u64 = 0x5008;
 const REG_MTA: u64 = 0x5200;
 const REG_RAL: u64 = 0x5400;
@@ -44,17 +49,27 @@ const REG_MANC: u64 = 0x5820;
 const REG_MANC2H: u64 = 0x5860;
 const REG_FWSM: u64 = 0x5B54;
 const REG_FEXTNVM11: u64 = 0x5BBC;
+const REG_FFLT_DBG: u64 = 0x5F04;
 
+const CTRL_LRST: u32 = 1 << 3;
+const CTRL_ASDE: u32 = 1 << 5;
 const CTRL_SLU: u32 = 1 << 6;
+const CTRL_FRCSPD: u32 = 1 << 11;
+const CTRL_FRCDPLX: u32 = 1 << 12;
 const CTRL_RST: u32 = 1 << 26;
 const CTRL_VME: u32 = 1 << 30;
 const CTRL_PHY_RST: u32 = 1 << 31;
+
+const CTRL_EXT_RO_DIS: u32 = 1 << 22;
+const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
 
 const RFCTL_EXSTEN: u32 = 1 << 15;
 const MANC_EN_MNG2HOST: u32 = 1 << 21;
 const MANC_ARP_EN: u32 = 1 << 13;
 const FWSM_PCIM2PCI: u32 = 1 << 24;
 const FEXTNVM11_DISABLE_MULR_FIX: u32 = 1 << 13;
+const FFLT_DBG_DONT_GATE_WAKE_DMA_CLK: u32 = 1 << 12;
+const IOSFPC_RDMTS_HEX: u32 = 1 << 16;
 
 const RCTL_EN: u32 = 1 << 1;
 const RCTL_UPE: u32 = 1 << 3;
@@ -69,6 +84,7 @@ const TCTL_EN: u32 = 1 << 1;
 const TCTL_PSP: u32 = 1 << 3;
 const TCTL_CT_SHIFT: u32 = 4;
 const TCTL_COLD_SHIFT: u32 = 12;
+const TCTL_RTLC: u32 = 1 << 24;
 const TCTL_MULR: u32 = 1 << 28;
 
 const TXDCTL_PTHRESH_31: u32 = 0x1F;
@@ -79,6 +95,7 @@ const TXDCTL_GRAN: u32 = 1 << 24;
 const TXDCTL_ENABLE: u32 = 1 << 25;
 const TXDCTL_DMA_BURST: u32 =
     TXDCTL_PTHRESH_31 | TXDCTL_HTHRESH_1 | TXDCTL_WTHRESH_1 | TXDCTL_COUNT_DESC | TXDCTL_GRAN;
+const TXDCTL_ICH_WB: u32 = TXDCTL_PTHRESH_31 | TXDCTL_WTHRESH_1 | TXDCTL_COUNT_DESC | TXDCTL_GRAN;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct E1000Stats {
@@ -104,6 +121,48 @@ pub struct E1000Device<H: Hal> {
     pub hal: H,
     mac: [u8; 6],
     rings: IntelRings,
+}
+
+fn delay_us<H: Hal>(hal: &H, us: i64) {
+    let start = hal.micros();
+    let mut last = start;
+    let mut stalled = 0usize;
+    loop {
+        let now = hal.micros();
+        if now.saturating_sub(start) >= us {
+            break;
+        }
+        if now == last {
+            stalled += 1;
+            if stalled >= 50_000 {
+                break;
+            }
+        } else {
+            last = now;
+            stalled = 0;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn is_i219(device_id: u16) -> bool {
+    matches!(
+        device_id,
+        0x0D4C..=0x0D4F
+            | 0x0D53
+            | 0x0D55
+            | 0x0DC5..=0x0DC8
+            | 0x156F..=0x1570
+            | 0x15B7..=0x15B9
+            | 0x15BB..=0x15BE
+            | 0x15D6..=0x15D8
+            | 0x15E3
+            | 0x15F4
+            | 0x15F9..=0x15FC
+            | 0x1A1C..=0x1A1F
+            | 0x550A..=0x550F
+            | 0x57A0..=0x57A1
+    )
 }
 
 fn wait_reg_clear<H: Hal>(hal: &H, base: u64, reg: u64, mask: u32, timeout_us: i64) -> bool {
@@ -200,14 +259,15 @@ impl<H: Hal> E1000Device<H> {
 
     /// Initializes an Intel e1000 / e1000e (82540EM, 82574L, I217, I218, I219) Ethernet controller:
     /// - Reads MAC from RAL/RAH, falling back to EEPROM (`EERD`), `fallback_mac`, or locally-administered default.
-    /// - Disables interrupts (`IMC = 0xFFFF_FFFF`), stops RX/TX cleanly without asserting destructive `CTRL.RST`.
-    /// - Clears `RFCTL` (`0x5008`, disabling `EXSTEN` extended descriptors) and `MRQC` (`0x5818`, disabling multi-queue RSS).
-    /// - Configures `MANC` (`0x5820`, setting `EN_MNG2HOST` and clearing `ARP_EN`) and `FEXTNVM11` (`0x5BBC`).
-    /// - Initializes RX ring in strict order: `RCTL=0` -> program `RDBAL/H`, `RDLEN`, `RDH=0`, `RDT=0` ->
-    ///   enable `RXDCTL` (`ENABLE | PTHRESH(16) | HTHRESH(4) | WTHRESH(1)`) -> enable `RCTL` -> write `RDT`
-    ///   (waiting for `FWSM.PCIM2PCI == 0` and verifying tail writeback).
-    /// - Initializes TX Queue 0 (`TXDCTL` with `PTHRESH/HTHRESH/GRAN/ENABLE`, `TCTL` with `EN | PSP`, clearing `MULR`)
-    ///   and leaves TX Queue 1 disabled.
+    /// - Disables interrupts (`IMC = 0xFFFF_FFFF`). On I219 (PCH-SPT through PCH-ADP), performs a safe
+    ///   MAC-only `CTRL.RST` (with `FEXTNVM11.DISABLE_MULR_FIX`, `SWFLAG`, 25ms no-MMIO wait, and no `PHY_RST`);
+    ///   on older models, stops RX/TX cleanly without asserting `CTRL.RST`.
+    /// - Clears `RFCTL` (`0x5008`, disabling `EXSTEN`) and `MRQC` (`0x5818`, disabling multi-queue RSS).
+    /// - Configures `FEXTNVM11`, `FFLT_DBG`, `IOSFPC`, `TARC0`/`TARC1`, and `MANC` per Linux `e1000e`.
+    /// - Initializes RX ring (`RCTL=0`, `RDTR=0`, `RADV=0`, `RXCSUM=0`, `RDBAL/H`, `RDLEN`, `RDH=0`, `RDT=0`,
+    ///   preserving default `RXDCTL` on I219 and configuring thresholds on older parts, enabling `RCTL`, then `RDT`).
+    /// - Initializes TX Queue 0 (preserving `TCTL.MULR` and using `TXDCTL = 0x0141001F` on both queues on I219)
+    ///   and leaves TX Queue 1 arbitration disabled in `TARC1`.
     pub fn new(
         pci: PciDevice,
         mmio_base: u64,
@@ -251,33 +311,96 @@ impl<H: Hal> E1000Device<H> {
 
         let tctl_init = hal.mmio_read32(mmio_base + REG_TCTL);
         let tipg_init = hal.mmio_read32(mmio_base + REG_TIPG);
+        let i219 = is_i219(pci.device_id);
 
-        // 3. Stop RX and TX queues cleanly without asserting destructive CTRL.RST
-        hal.mmio_write32(mmio_base + REG_RCTL, 0);
-        hal.mmio_write32(mmio_base + REG_TCTL, 0);
-        hal.mmio_write32(mmio_base + REG_RXDCTL, 0);
-        hal.mmio_write32(mmio_base + REG_RXDCTL + 0x100, 0);
-        hal.mmio_write32(mmio_base + REG_TXDCTL, 0);
-        hal.mmio_write32(mmio_base + REG_TXDCTL + 0x100, 0);
-        let _ = wait_reg_clear(&hal, mmio_base, REG_RXDCTL, RXDCTL_ENABLE, 20_000);
-        let _ = wait_reg_clear(&hal, mmio_base, REG_TXDCTL, TXDCTL_ENABLE, 20_000);
+        if i219 {
+            // I219 (PCH-SPT through PCH-ADP) retains stale prefetched RX descriptors from
+            // UEFI UNDI in its internal FIFO across RCTL=0, which permanently desynchronizes
+            // RxDesc writebacks from rx_bufs unless a MAC-only CTRL.RST (without PHY_RST)
+            // is issued. Follow iPXE intel.c + Linux ich8lan.c: set FEXTNVM11.DISABLE_MULR_FIX
+            // before reset, stop RX/TX, acquire SWFLAG, pulse CTRL.RST without PHY_RST, and
+            // wait 20ms with zero MMIO reads.
+            let fextnvm11 = hal.mmio_read32(mmio_base + REG_FEXTNVM11);
+            if fextnvm11 != 0xFFFF_FFFF {
+                hal.mmio_write32(
+                    mmio_base + REG_FEXTNVM11,
+                    fextnvm11 | FEXTNVM11_DISABLE_MULR_FIX,
+                );
+            }
+            hal.mmio_write32(mmio_base + REG_RCTL, 0);
+            hal.mmio_write32(mmio_base + REG_TCTL, TCTL_PSP);
+            let _ = hal.mmio_read32(mmio_base + REG_STATUS);
+            delay_us(&hal, 10_000);
 
-        for q_off in [0u64, 0x100u64] {
-            hal.mmio_write32(mmio_base + REG_RDBAH + q_off, 0);
-            hal.mmio_write32(mmio_base + REG_RDBAL + q_off, 0);
-            hal.mmio_write32(mmio_base + REG_RDLEN + q_off, 0);
-            hal.mmio_write32(mmio_base + REG_RDH + q_off, 0);
-            Self::safe_write_tail(&hal, mmio_base, REG_RDT + q_off, 0);
+            // Best-effort acquire EXTCNF_CTRL.SWFLAG (bit 5) before MAC reset.
+            let ext = hal.mmio_read32(mmio_base + REG_EXTCNF_CTRL);
+            if ext != 0xFFFF_FFFF {
+                hal.mmio_write32(mmio_base + REG_EXTCNF_CTRL, ext | (1 << 5));
+                delay_us(&hal, 2_000);
+            }
 
-            hal.mmio_write32(mmio_base + REG_TDBAH + q_off, 0);
-            hal.mmio_write32(mmio_base + REG_TDBAL + q_off, 0);
-            hal.mmio_write32(mmio_base + REG_TDLEN + q_off, 0);
-            hal.mmio_write32(mmio_base + REG_TDH + q_off, 0);
-            Self::safe_write_tail(&hal, mmio_base, REG_TDT + q_off, 0);
+            let orig_ctrl = hal.mmio_read32(mmio_base + REG_CTRL);
+            if orig_ctrl != 0xFFFF_FFFF {
+                hal.mmio_write32(mmio_base + REG_CTRL, (orig_ctrl & !CTRL_PHY_RST) | CTRL_RST);
+                // Do NOT touch MMIO for 20ms after CTRL.RST on I219 (hardware erratum).
+                delay_us(&hal, 25_000);
+
+                let new_ctrl = (orig_ctrl
+                    & !(CTRL_RST
+                        | CTRL_PHY_RST
+                        | CTRL_LRST
+                        | CTRL_FRCSPD
+                        | CTRL_FRCDPLX
+                        | CTRL_VME))
+                    | CTRL_SLU
+                    | CTRL_ASDE;
+                hal.mmio_write32(mmio_base + REG_CTRL, new_ctrl);
+                delay_us(&hal, 20_000);
+            }
+
+            let ext = hal.mmio_read32(mmio_base + REG_EXTCNF_CTRL);
+            if ext != 0xFFFF_FFFF && (ext & (1 << 5)) != 0 {
+                hal.mmio_write32(mmio_base + REG_EXTCNF_CTRL, ext & !(1 << 5));
+            }
+
+            hal.mmio_write32(mmio_base + REG_IMC, 0xFFFF_FFFF);
+            let _ = hal.mmio_read32(mmio_base + REG_ICR);
+
+            let ctrl_ext = hal.mmio_read32(mmio_base + REG_CTRL_EXT);
+            if ctrl_ext != 0xFFFF_FFFF {
+                hal.mmio_write32(
+                    mmio_base + REG_CTRL_EXT,
+                    ctrl_ext | CTRL_EXT_RO_DIS | CTRL_EXT_DRV_LOAD,
+                );
+            }
+        } else {
+            // 3. Stop RX and TX queues cleanly without asserting destructive CTRL.RST
+            hal.mmio_write32(mmio_base + REG_RCTL, 0);
+            hal.mmio_write32(mmio_base + REG_TCTL, 0);
+            hal.mmio_write32(mmio_base + REG_RXDCTL, 0);
+            hal.mmio_write32(mmio_base + REG_RXDCTL + 0x100, 0);
+            hal.mmio_write32(mmio_base + REG_TXDCTL, 0);
+            hal.mmio_write32(mmio_base + REG_TXDCTL + 0x100, 0);
+            let _ = wait_reg_clear(&hal, mmio_base, REG_RXDCTL, RXDCTL_ENABLE, 20_000);
+            let _ = wait_reg_clear(&hal, mmio_base, REG_TXDCTL, TXDCTL_ENABLE, 20_000);
+
+            for q_off in [0u64, 0x100u64] {
+                hal.mmio_write32(mmio_base + REG_RDBAH + q_off, 0);
+                hal.mmio_write32(mmio_base + REG_RDBAL + q_off, 0);
+                hal.mmio_write32(mmio_base + REG_RDLEN + q_off, 0);
+                hal.mmio_write32(mmio_base + REG_RDH + q_off, 0);
+                Self::safe_write_tail(&hal, mmio_base, REG_RDT + q_off, 0);
+
+                hal.mmio_write32(mmio_base + REG_TDBAH + q_off, 0);
+                hal.mmio_write32(mmio_base + REG_TDBAL + q_off, 0);
+                hal.mmio_write32(mmio_base + REG_TDLEN + q_off, 0);
+                hal.mmio_write32(mmio_base + REG_TDH + q_off, 0);
+                Self::safe_write_tail(&hal, mmio_base, REG_TDT + q_off, 0);
+            }
+
+            hal.mmio_write32(mmio_base + REG_IMC, 0xFFFF_FFFF);
+            let _ = hal.mmio_read32(mmio_base + REG_ICR);
         }
-
-        hal.mmio_write32(mmio_base + REG_IMC, 0xFFFF_FFFF);
-        let _ = hal.mmio_read32(mmio_base + REG_ICR);
 
         // 4. Clear RFCTL (disabling EXSTEN) and MRQC (disabling multi-queue RSS)
         let rfctl = hal.mmio_read32(mmio_base + REG_RFCTL);
@@ -289,19 +412,58 @@ impl<H: Hal> E1000Device<H> {
         hal.mmio_write32(mmio_base + REG_RFCTL, new_rfctl);
         hal.mmio_write32(mmio_base + REG_MRQC, 0);
 
-        // 5. Configure FEXTNVM11, TARC0, and MANC
+        let tctl = if tctl_init != 0 && tctl_init != 0xFFFF_FFFF {
+            // Preserve TCTL.MULR on I219/PCH (clearing MULR after UEFI UNDI stalls TX DMA).
+            if i219 {
+                tctl_init | TCTL_EN | TCTL_PSP | TCTL_RTLC
+            } else {
+                (tctl_init & !TCTL_MULR) | TCTL_EN | TCTL_PSP | TCTL_RTLC
+            }
+        } else {
+            TCTL_EN | TCTL_PSP | TCTL_RTLC | (0x0F << TCTL_CT_SHIFT) | (0x40 << TCTL_COLD_SHIFT)
+        };
+
+        // 5. Configure FEXTNVM11, FFLT_DBG, IOSFPC, TARC0/TARC1, and MANC per Linux e1000e ich8lan/netdev.c
         let fextnvm11 = hal.mmio_read32(mmio_base + REG_FEXTNVM11);
         if fextnvm11 != 0xFFFF_FFFF {
+            // On I219 (PCH-SPT+), set FEXTNVM11.DISABLE_MULR_FIX (bit 13) matching Linux e1000e & iPXE.
+            let new_fext11 = if i219 {
+                fextnvm11 | FEXTNVM11_DISABLE_MULR_FIX
+            } else {
+                fextnvm11 & !FEXTNVM11_DISABLE_MULR_FIX
+            };
+            hal.mmio_write32(mmio_base + REG_FEXTNVM11, new_fext11);
+        }
+        let fflt_dbg = hal.mmio_read32(mmio_base + REG_FFLT_DBG);
+        if fflt_dbg != 0xFFFF_FFFF {
             hal.mmio_write32(
-                mmio_base + REG_FEXTNVM11,
-                fextnvm11 & !FEXTNVM11_DISABLE_MULR_FIX,
+                mmio_base + REG_FFLT_DBG,
+                fflt_dbg | FFLT_DBG_DONT_GATE_WAKE_DMA_CLK,
             );
+        }
+        let iosfpc = hal.mmio_read32(mmio_base + REG_IOSFPC);
+        if iosfpc != 0xFFFF_FFFF {
+            hal.mmio_write32(mmio_base + REG_IOSFPC, iosfpc | IOSFPC_RDMTS_HEX);
         }
         let tarc0 = hal.mmio_read32(mmio_base + REG_TARC0);
         if tarc0 != 0xFFFF_FFFF {
-            let tarc_val = (tarc0 & 0xCFFF_FFFF) | 0x2000_0000;
-            hal.mmio_write32(mmio_base + REG_TARC0, tarc_val);
-            hal.mmio_write32(mmio_base + REG_TARC0 + 0x100, tarc_val);
+            // ich8lan: set required HW bits (23, 24, 26, 27) and SPT+ 2-req errata (bit 29, clear bit 28).
+            // Never copy TARC0 (with ENABLE bit 10) into TARC1 while TX Queue 1 is disabled!
+            let tarc0_val =
+                (tarc0 & 0xCFFF_FFFF) | 0x2000_0000 | (1 << 23) | (1 << 24) | (1 << 26) | (1 << 27);
+            hal.mmio_write32(mmio_base + REG_TARC0, tarc0_val);
+        }
+        let tarc1 = hal.mmio_read32(mmio_base + REG_TARC0 + 0x100);
+        if tarc1 != 0xFFFF_FFFF {
+            // ich8lan: keep TX queue 1 disabled (clear bit 10), set bits 24, 26, 30, and set bit 28
+            // iff TCTL.MULR is 0 (clear bit 28 when TCTL.MULR is 1).
+            let mut tarc1_val = (tarc1 & !(1 << 10)) | (1 << 24) | (1 << 26) | (1 << 30);
+            if (tctl & TCTL_MULR) != 0 {
+                tarc1_val &= !(1 << 28);
+            } else {
+                tarc1_val |= 1 << 28;
+            }
+            hal.mmio_write32(mmio_base + REG_TARC0 + 0x100, tarc1_val);
         }
         let manc = hal.mmio_read32(mmio_base + REG_MANC);
         if manc != 0xFFFF_FFFF {
@@ -326,6 +488,9 @@ impl<H: Hal> E1000Device<H> {
 
         // 9. Initialize RX ring in strict order
         hal.mmio_write32(mmio_base + REG_RCTL, 0);
+        hal.mmio_write32(mmio_base + REG_RDTR, 0);
+        hal.mmio_write32(mmio_base + REG_RADV, 0);
+        hal.mmio_write32(mmio_base + REG_RXCSUM, 0);
         hal.mmio_write32(mmio_base + REG_RDBAH, (rings.rx_ring.phys >> 32) as u32);
         hal.mmio_write32(mmio_base + REG_RDBAL, rings.rx_ring.phys as u32);
         hal.mmio_write32(mmio_base + REG_RDLEN, IntelRings::RX_RING_BYTES as u32);
@@ -339,19 +504,21 @@ impl<H: Hal> E1000Device<H> {
         rings.rx_cur = rx_start;
         hal.mmio_write32(mmio_base + REG_RDT, rx_start as u32);
 
-        let rxdctl_orig = hal.mmio_read32(mmio_base + REG_RXDCTL);
-        let rxdctl_base = if rxdctl_orig == 0xFFFF_FFFF {
-            0
-        } else {
-            rxdctl_orig & !(0x3F | (0x3F << 8) | (0x3F << 16))
-        };
-        let rxdctl = rxdctl_base | 16 | (4 << 8) | (1 << 16) | RXDCTL_ENABLE;
-        hal.mmio_write32(mmio_base + REG_RXDCTL, rxdctl);
-        hal.mmio_write32(mmio_base + REG_RXDCTL + 0x100, 0);
+        if !i219 {
+            let rxdctl_orig = hal.mmio_read32(mmio_base + REG_RXDCTL);
+            let rxdctl_base = if rxdctl_orig == 0xFFFF_FFFF {
+                0
+            } else {
+                rxdctl_orig & !(0x3F | (0x3F << 8) | (0x3F << 16))
+            };
+            let rxdctl = rxdctl_base | 16 | (4 << 8) | (1 << 16) | RXDCTL_ENABLE;
+            hal.mmio_write32(mmio_base + REG_RXDCTL, rxdctl);
+            hal.mmio_write32(mmio_base + REG_RXDCTL + 0x100, 0);
 
-        for _ in 0..1_000 {
-            if (hal.mmio_read32(mmio_base + REG_RXDCTL) & RXDCTL_ENABLE) != 0 {
-                break;
+            for _ in 0..1_000 {
+                if (hal.mmio_read32(mmio_base + REG_RXDCTL) & RXDCTL_ENABLE) != 0 {
+                    break;
+                }
             }
         }
 
@@ -382,21 +549,24 @@ impl<H: Hal> E1000Device<H> {
         } else {
             txdctl_orig & !(0x3F | (0x3F << 8) | (0x3F << 16))
         };
-        let txdctl = txdctl_base | TXDCTL_DMA_BURST | TXDCTL_ENABLE;
+        let txdctl = if i219 {
+            // Linux ich8lan.c: GRAN=1, COUNT_DESC=1, WTHRESH=1, PTHRESH=31 (no HTHRESH/bit25).
+            txdctl_base | TXDCTL_ICH_WB
+        } else {
+            txdctl_base | TXDCTL_DMA_BURST | TXDCTL_ENABLE
+        };
         hal.mmio_write32(mmio_base + REG_TXDCTL, txdctl);
-        hal.mmio_write32(mmio_base + REG_TXDCTL + 0x100, 0);
+        // Linux e1000e erratum workaround: set TXDCTL(1) to the same value as TXDCTL(0).
+        hal.mmio_write32(mmio_base + REG_TXDCTL + 0x100, txdctl);
 
-        for _ in 0..1_000 {
-            if (hal.mmio_read32(mmio_base + REG_TXDCTL) & TXDCTL_ENABLE) != 0 {
-                break;
+        if !i219 {
+            for _ in 0..1_000 {
+                if (hal.mmio_read32(mmio_base + REG_TXDCTL) & TXDCTL_ENABLE) != 0 {
+                    break;
+                }
             }
         }
 
-        let tctl = if tctl_init != 0 && tctl_init != 0xFFFF_FFFF {
-            (tctl_init & !TCTL_MULR) | TCTL_EN | TCTL_PSP
-        } else {
-            TCTL_EN | TCTL_PSP | (0x0F << TCTL_CT_SHIFT) | (0x40 << TCTL_COLD_SHIFT)
-        };
         hal.mmio_write32(mmio_base + REG_TCTL, tctl);
 
         // On PCH LOMs (I217/I218/I219), TDT writes while TCTL.EN == 0 may be ignored.
